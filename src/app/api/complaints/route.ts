@@ -32,6 +32,8 @@ export async function GET() {
 
   const authorizedMap = new Map<string, Record<string, unknown>>();
   let userVotes: string[] = [];
+  const myComplaintIds = new Set<string>();
+const currentUserId = (ctx.user?.id ?? ctx.profile?.id ?? null) as string | null;
 
   if (ctx.user) {
     const [{ data: ownOrStaffRows }, { data: voteRows }] = await Promise.all([
@@ -49,6 +51,7 @@ export async function GET() {
 
     for (const row of ownOrStaffRows ?? []) {
       authorizedMap.set(row.id as string, row as Record<string, unknown>);
+      myComplaintIds.add(String(row.id));
     }
     userVotes = (voteRows ?? []).map((v) => v.complaint_id as string);
   }
@@ -125,7 +128,10 @@ export async function GET() {
       return {
         id: pub.id as string,
         complaint_number: pub.complaint_number as string,
-        citizen_id: authRow?.citizen_id ?? pub?.citizen_id ?? null,
+        citizen_id:
+  (authRow?.citizen_id as string | null) ??
+  (myComplaintIds.has(String(pub.id)) ? currentUserId : null) ??
+  null,
         title: pub.title as string,
         description: pub.description as string,
         category: pub.category as Complaint['category'],
