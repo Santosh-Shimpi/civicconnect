@@ -1,0 +1,5149 @@
+﻿--- FILE: next.config.ts ---
+import type { NextConfig } from 'next';
+const nextConfig: NextConfig = { images: { remotePatterns: [{ protocol: 'https', hostname: '**' }] } };
+export default nextConfig;
+
+--- FILE: package.json ---
+{
+  "name": "civicconnect",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:smoke": "node scripts-smoke-test.mjs"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.7.0",
+    "@supabase/supabase-js": "^2.90.0",
+    "leaflet": "^1.9.4",
+    "lucide-react": "^0.468.0",
+    "next": "^16.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "react-leaflet": "^5.0.0",
+    "recharts": "^2.15.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/leaflet": "^1.9.16",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "eslint": "^9.0.0",
+    "eslint-config-next": "^16.0.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  }
+}
+
+--- FILE: tsconfig.json ---
+{
+  "compilerOptions": {
+    "target": "ES2017",
+    "lib": [
+      "dom",
+      "dom.iterable",
+      "esnext"
+    ],
+    "allowJs": true,
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "jsx": "react-jsx",
+    "incremental": true,
+    "plugins": [
+      {
+        "name": "next"
+      }
+    ],
+    "paths": {
+      "@/*": [
+        "./src/*"
+      ]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "**/*.ts",
+    "**/*.tsx",
+    ".next/types/**/*.ts",
+    ".next/dev/types/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}
+
+--- FILE: src\lib\supabase\middleware.ts ---
+import { createServerClient } from '@supabase/ssr';
+import { NextResponse, type NextRequest } from 'next/server';
+import { hasLiveSupabaseEnv, isStaffRole } from '@/lib/auth-helpers';
+
+const PROTECTED_CITIZEN_PREFIXES = ['/citizen', '/notifications'];
+const PROTECTED_ADMIN_PREFIXES = ['/admin'];
+
+export async function updateSession(request: NextRequest) {
+  let supabaseResponse = NextResponse.next({ request });
+
+  if (!hasLiveSupabaseEnv()) {
+    return supabaseResponse;
+  }
+
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return request.cookies.getAll();
+        },
+        setAll(cookiesToSet) {
+          cookiesToSet.forEach(({ name, value }) =>
+            request.cookies.set(name, value)
+          );
+          supabaseResponse = NextResponse.next({ request });
+          cookiesToSet.forEach(({ name, value, options }) =>
+            supabaseResponse.cookies.set(name, value, options)
+          );
+        },
+      },
+    }
+  );
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  const pathname = request.nextUrl.pathname;
+  const needsAdmin = PROTECTED_ADMIN_PREFIXES.some((p) =>
+    pathname.startsWith(p)
+  );
+  const needsCitizen = PROTECTED_CITIZEN_PREFIXES.some((p) =>
+    pathname.startsWith(p)
+  );
+
+  if ((needsAdmin || needsCitizen) && !user) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = '/auth/login';
+    loginUrl.searchParams.set('next', pathname);
+    return NextResponse.redirect(loginUrl);
+  }
+
+  if (needsAdmin && user) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role, is_active')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (!profile || profile.is_active === false || !isStaffRole(profile.role)) {
+      const deniedUrl = request.nextUrl.clone();
+      deniedUrl.pathname = '/';
+      deniedUrl.searchParams.set('error', 'admin_access_required');
+      return NextResponse.redirect(deniedUrl);
+    }
+  }
+
+  return supabaseResponse;
+}
+
+--- FILE: src\middleware.ts ---
+import type { NextRequest } from 'next/server';
+import { updateSession } from '@/lib/supabase/middleware';
+
+export async function middleware(request: NextRequest) {
+  return updateSession(request);
+}
+
+export const config = {
+  matcher: [
+    '/((?!_next/static|_next/image|favicon.ico|geo/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+};
+
+--- FILE: src\lib\analytics.ts ---
+import type { AnalyticsSummary, Category, Complaint, Status } from './types';
+import { categories, districts } from './karnataka-data';
+
+const ALL_STATUSES: Status[] = [
+  'Submitted',
+  'Under Review',
+  'Assigned',
+  'In Progress',
+  'Resolved',
+  'Rejected',
+  'Reopened',
+];
+
+export function isComplaintOverdue(c: Complaint, nowMs = Date.now()): boolean {
+  if (c.status === 'Resolved' || c.status === 'Rejected') return false;
+  if (!c.due_at) return false;
+  return new Date(c.due_at).getTime() < nowMs;
+}
+
+export function computeAnalytics(
+  complaints: Complaint[],
+  nowMs = Date.now()
+): AnalyticsSummary {
+  const pendingStatuses: Status[] = ['Submitted', 'Under Review', 'Assigned', 'Reopened'];
+  const pending = complaints.filter((c) => pendingStatuses.includes(c.status)).length;
+  const inProgress = complaints.filter((c) => c.status === 'In Progress').length;
+  const resolvedList = complaints.filter((c) => c.status === 'Resolved');
+  const resolved = resolvedList.length;
+  const rejected = complaints.filter((c) => c.status === 'Rejected').length;
+  const reopened = complaints.filter(
+    (c) => c.status === 'Reopened' || (c.reopen_count ?? 0) > 0
+  ).length;
+  const overdue = complaints.filter((c) => isComplaintOverdue(c, nowMs)).length;
+
+  const resolutionDurations = resolvedList
+    .filter((c) => c.resolvedAt)
+    .map(
+      (c) =>
+        (new Date(c.resolvedAt as string).getTime() -
+          new Date(c.createdAt).getTime()) /
+        3600000
+    )
+    .filter((h) => Number.isFinite(h) && h >= 0);
+
+  const avgResolutionHours =
+    resolutionDurations.length > 0
+      ? Number(
+          (
+            resolutionDurations.reduce((a, b) => a + b, 0) /
+            resolutionDurations.length
+          ).toFixed(1)
+        )
+      : null;
+
+  const byStatus = ALL_STATUSES.map((status) => ({
+    status,
+    count: complaints.filter((c) => c.status === status).length,
+  }));
+
+  const byCategory = categories.map((category: Category) => ({
+    category,
+    count: complaints.filter((c) => c.category === category).length,
+  }));
+
+  const byDistrict = districts.map((district) => {
+    const inDist = complaints.filter((c) => c.district === district);
+    return {
+      district,
+      count: inDist.length,
+      resolved: inDist.filter((c) => c.status === 'Resolved').length,
+    };
+  });
+
+  const deptMap = new Map<
+    string,
+    { department: string; total: number; resolved: number; overdue: number }
+  >();
+  for (const c of complaints) {
+    const key = c.department || 'General Civic Services';
+    const current = deptMap.get(key) || {
+      department: key,
+      total: 0,
+      resolved: 0,
+      overdue: 0,
+    };
+    current.total += 1;
+    if (c.status === 'Resolved') current.resolved += 1;
+    if (isComplaintOverdue(c, nowMs)) current.overdue += 1;
+    deptMap.set(key, current);
+  }
+  const byDepartment = Array.from(deptMap.values()).sort(
+    (a, b) => b.total - a.total
+  );
+
+  // 10-day trend window
+  const trends: { date: string; submitted: number; resolved: number }[] = [];
+  for (let offset = 9; offset >= 0; offset -= 1) {
+    const day = new Date(nowMs - offset * 86400000);
+    const isoDay = day.toISOString().slice(0, 10);
+    const label = day.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+    });
+    const submitted = complaints.filter(
+      (c) => c.createdAt.slice(0, 10) === isoDay
+    ).length;
+    const dayResolved = complaints.filter(
+      (c) => c.resolvedAt && c.resolvedAt.slice(0, 10) === isoDay
+    ).length;
+    trends.push({ date: label, submitted, resolved: dayResolved });
+  }
+
+  return {
+    total: complaints.length,
+    pending,
+    inProgress,
+    resolved,
+    rejected,
+    reopened,
+    overdue,
+    avgResolutionHours,
+    byStatus,
+    byCategory,
+    byDistrict,
+    byDepartment,
+    trends,
+  };
+}
+
+--- FILE: src\lib\api-utils.ts ---
+import { NextResponse } from 'next/server';
+import { createServerSupabaseClient } from '@/lib/supabase/server';
+import { isStaffRole } from '@/lib/auth-helpers';
+import type { Profile } from '@/lib/types';
+
+export function getClientIp(request: Request): string {
+  const fwd = request.headers.get('x-forwarded-for');
+  if (fwd) return fwd.split(',')[0].trim();
+  return request.headers.get('x-real-ip') || 'unknown';
+}
+
+export async function getAuthenticatedContext() {
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return {
+      configured: false as const,
+      supabase: null,
+      user: null,
+      profile: null,
+    };
+  }
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    return {
+      configured: true as const,
+      supabase,
+      user: null,
+      profile: null,
+    };
+  }
+
+  const { data: profile } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  return {
+    configured: true as const,
+    supabase,
+    user,
+    profile: (profile as Profile | null) ?? null,
+  };
+}
+
+export function unauthorizedResponse(message = 'Authentication required.') {
+  return NextResponse.json({ error: message }, { status: 401 });
+}
+
+export function forbiddenResponse(message = 'Insufficient permissions.') {
+  return NextResponse.json({ error: message }, { status: 403 });
+}
+
+export function requireStaff(profile: Profile | null): boolean {
+  return Boolean(profile && profile.is_active !== false && isStaffRole(profile.role));
+}
+
+--- FILE: src\lib\auth-helpers.ts ---
+import type { UserRole } from './types';
+
+export const STAFF_ROLES: UserRole[] = [
+  'officer',
+  'department_admin',
+  'super_admin',
+  'admin',
+];
+
+export function isStaffRole(role?: string | null): boolean {
+  return Boolean(role && STAFF_ROLES.includes(role as UserRole));
+}
+
+export function isSuperAdminRole(role?: string | null): boolean {
+  return role === 'super_admin' || role === 'admin';
+}
+
+export function isDepartmentAdminRole(role?: string | null): boolean {
+  return role === 'department_admin' || isSuperAdminRole(role);
+}
+
+export function formatRoleLabel(role?: string | null): string {
+  switch (role) {
+    case 'super_admin':
+    case 'admin':
+      return 'Super Administrator';
+    case 'department_admin':
+      return 'Department Administrator';
+    case 'officer':
+      return 'Field Officer';
+    default:
+      return 'Citizen';
+  }
+}
+
+/**
+ * Returns true only when real Supabase URL + anon key are configured and not placeholder values.
+ */
+export function hasLiveSupabaseEnv(): boolean {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() || '';
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() || '';
+  if (!url || !key) return false;
+  if (url.includes('YOUR_PROJECT') || key.includes('YOUR_SUPABASE')) return false;
+  return url.startsWith('https://') || url.startsWith('http://');
+}
+
+/**
+ * Local demo mode is strictly disabled whenever live Supabase credentials are configured.
+ * It only runs as an offline academic preview when Supabase is not yet connected.
+ */
+export function isLocalPreviewModeEnabled(): boolean {
+  return !hasLiveSupabaseEnv();
+}
+
+export function canReopenComplaint(params: {
+  status: string;
+  resolvedAt?: string | null;
+  reopenCount?: number;
+  isOwner: boolean;
+}): { eligible: boolean; reason?: string } {
+  if (!params.isOwner) {
+    return { eligible: false, reason: 'Only the reporting citizen can reopen a complaint.' };
+  }
+  if (params.status !== 'Resolved') {
+    return { eligible: false, reason: 'Only resolved complaints can be reopened.' };
+  }
+  if ((params.reopenCount ?? 0) >= 2) {
+    return { eligible: false, reason: 'Maximum reopen limit (2) reached for this complaint.' };
+  }
+  if (params.resolvedAt) {
+    const resolvedTime = new Date(params.resolvedAt).getTime();
+    const daysSince = (Date.now() - resolvedTime) / (1000 * 60 * 60 * 24);
+    if (daysSince > 14) {
+      return {
+        eligible: false,
+        reason: 'Reopening window (14 days after resolution) has expired.',
+      };
+    }
+  }
+  return { eligible: true };
+}
+
+--- FILE: src\lib\data.ts ---
+import type {
+  ActivityLogRecord,
+  Complaint,
+  Department,
+  NotificationRecord,
+  Officer,
+} from './types';
+import {
+  categories,
+  departmentsByCategory,
+  districts,
+  taluksByDistrict,
+} from './karnataka-data';
+import { maskPublicCoordinates } from './geo-privacy';
+
+export { districts, taluksByDistrict, categories };
+export const departments = departmentsByCategory;
+
+const now = new Date();
+const agoHours = (hours: number) =>
+  new Date(now.getTime() - hours * 3600000).toISOString();
+const aheadHours = (hours: number) =>
+  new Date(now.getTime() + hours * 3600000).toISOString();
+
+function makeSeedComplaint(
+  partial: Omit<Complaint, 'public_latitude' | 'public_longitude' | 'complaint_number'>
+): Complaint {
+  const masked = maskPublicCoordinates(
+    partial.latitude,
+    partial.longitude,
+    partial.id
+  );
+  return {
+    ...partial,
+    complaint_number: partial.id,
+    public_latitude: masked.publicLatitude,
+    public_longitude: masked.publicLongitude,
+  };
+}
+
+export const seedDepartments: Department[] = [
+  {
+    id: 'dept-road',
+    name: 'Road Maintenance',
+    code: 'ROADS',
+    description: 'Road repairs, potholes, footpaths and public road conditions',
+    sla_hours: 72,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-sanitation',
+    name: 'Sanitation',
+    code: 'SANIT',
+    description: 'Garbage collection, solid waste management and public cleanliness',
+    sla_hours: 24,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-electrical',
+    name: 'Electrical Maintenance',
+    code: 'ELEC',
+    description: 'Streetlights, high-mast lamps and public electrical infrastructure',
+    sla_hours: 48,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-drainage',
+    name: 'Drainage & Sewage',
+    code: 'DRAIN',
+    description: 'Stormwater drains, clogged culverts and sewage overflow concerns',
+    sla_hours: 48,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-water',
+    name: 'Water Supply',
+    code: 'WATER',
+    description: 'Municipal water supply pipelines, leakages and valve repairs',
+    sla_hours: 24,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-works',
+    name: 'Public Works',
+    code: 'WORKS',
+    description: 'Parks, bus shelters, public buildings and civic infrastructure',
+    sla_hours: 96,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+  {
+    id: 'dept-general',
+    name: 'General Civic Services',
+    code: 'GEN',
+    description: 'Other civic grievances and inter-departmental coordination',
+    sla_hours: 72,
+    is_active: true,
+    created_at: agoHours(720),
+  },
+];
+
+export const seedOfficers: Officer[] = [
+  {
+    id: 'off-1',
+    profile_id: 'demo-officer-1',
+    department_id: 'dept-road',
+    department_name: 'Road Maintenance',
+    employee_code: 'RCR-RD-101',
+    designation: 'Assistant Engineer (Roads)',
+    district: 'Raichur',
+    taluk: 'Raichur',
+    full_name: 'Ramesh Kulkarni',
+    email: 'ramesh.roads@raichur.civic.demo',
+    is_active: true,
+    created_at: agoHours(600),
+  },
+  {
+    id: 'off-2',
+    profile_id: 'demo-officer-2',
+    department_id: 'dept-sanitation',
+    department_name: 'Sanitation',
+    employee_code: 'RCR-SN-104',
+    designation: 'Sanitary Inspector',
+    district: 'Raichur',
+    taluk: 'Raichur',
+    full_name: 'Lakshmi Devi',
+    email: 'lakshmi.sanitation@raichur.civic.demo',
+    is_active: true,
+    created_at: agoHours(540),
+  },
+  {
+    id: 'off-3',
+    profile_id: 'demo-officer-3',
+    department_id: 'dept-water',
+    department_name: 'Water Supply',
+    employee_code: 'RCR-WT-108',
+    designation: 'Junior Water Engineer',
+    district: 'Raichur',
+    taluk: 'Sindhanur',
+    full_name: 'Syed Irfan',
+    email: 'irfan.water@raichur.civic.demo',
+    is_active: true,
+    created_at: agoHours(480),
+  },
+];
+
+export const seedComplaints: Complaint[] = [
+  makeSeedComplaint({
+    id: 'CC-2026-00001',
+    citizen_id: 'demo-citizen-1',
+    title: 'Large pothole near Gandhi Chowk',
+    description:
+      'A deep pothole is creating difficulty for two-wheelers and pedestrians near the main junction. Please inspect and repair the road.',
+    category: 'Pothole / Road Damage',
+    status: 'In Progress',
+    priority: 'High',
+    area: 'Gandhi Chowk, Raichur',
+    taluk: 'Raichur',
+    district: 'Raichur',
+    createdAt: agoHours(96),
+    updatedAt: agoHours(12),
+    due_at: agoHours(24), // Overdue demo case for SLA monitor
+    citizen: 'Demo Citizen',
+    citizenEmail: 'citizen@demo.com',
+    votes: 18,
+    latitude: 16.2055,
+    longitude: 77.355,
+    department: 'Road Maintenance',
+    department_id: 'dept-road',
+    assigned_officer_id: 'off-1',
+    assigned_officer_name: 'Ramesh Kulkarni',
+    is_public: true,
+    reopen_count: 0,
+    updates: [
+      'Complaint submitted',
+      'Reviewed by civic team',
+      'Assigned to Road Maintenance (Ramesh Kulkarni)',
+      'Repair work started at site',
+    ],
+    comments: [
+      {
+        id: 'cmt-1',
+        complaint_id: 'CC-2026-00001',
+        author_id: 'demo-officer-1',
+        author_name: 'Ramesh Kulkarni',
+        author_role: 'officer',
+        message: 'Site inspected; cold-mix patching scheduled for tonight.',
+        is_internal: false,
+        created_at: agoHours(12),
+      },
+    ],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00002',
+    citizen_id: 'demo-citizen-1',
+    title: 'Garbage accumulation near market',
+    description:
+      'Waste has accumulated near the market entrance over the last two days. It needs prompt collection and cleaning.',
+    category: 'Garbage / Waste',
+    status: 'Under Review',
+    priority: 'Medium',
+    area: 'Main Market, Raichur',
+    taluk: 'Raichur',
+    district: 'Raichur',
+    createdAt: agoHours(48),
+    updatedAt: agoHours(20),
+    due_at: agoHours(24), // Overdue
+    citizen: 'Demo Citizen',
+    citizenEmail: 'citizen@demo.com',
+    votes: 12,
+    latitude: 16.212,
+    longitude: 77.354,
+    department: 'Sanitation',
+    department_id: 'dept-sanitation',
+    is_public: true,
+    reopen_count: 0,
+    updates: ['Complaint submitted', 'Awaiting verification'],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00003',
+    citizen_id: 'demo-citizen-1',
+    title: 'Streetlight not working',
+    description:
+      'The streetlight at the railway station approach road junction has not been working for several nights.',
+    category: 'Streetlight Failure',
+    status: 'Resolved',
+    priority: 'Low',
+    area: 'Station Road, Raichur',
+    taluk: 'Raichur',
+    district: 'Raichur',
+    createdAt: agoHours(192),
+    updatedAt: agoHours(36),
+    resolvedAt: agoHours(36),
+    due_at: agoHours(144),
+    citizen: 'Demo Citizen',
+    citizenEmail: 'citizen@demo.com',
+    votes: 9,
+    latitude: 16.198,
+    longitude: 77.361,
+    department: 'Electrical Maintenance',
+    department_id: 'dept-electrical',
+    resolution_note: 'Replaced faulty LED driver and tested pole timer.',
+    resolution_verified_at: agoHours(36),
+    is_public: true,
+    reopen_count: 0,
+    updates: [
+      'Complaint submitted',
+      'Assigned to Electrical Maintenance',
+      'Light repaired',
+      'Marked resolved and verified',
+    ],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00004',
+    citizen_id: 'demo-citizen-2',
+    title: 'Blocked roadside drain',
+    description:
+      'Drain water is stagnant near the bus stand entrance and causing inconvenience to nearby residents and commuters.',
+    category: 'Drainage / Sewage',
+    status: 'Submitted',
+    priority: 'High',
+    area: 'Manvi Bus Stand area',
+    taluk: 'Manvi',
+    district: 'Raichur',
+    createdAt: agoHours(18),
+    updatedAt: agoHours(18),
+    due_at: aheadHours(30),
+    citizen: 'Asha Patil',
+    citizenEmail: 'asha@citizen.demo',
+    votes: 7,
+    latitude: 15.991,
+    longitude: 77.05,
+    department: 'Drainage & Sewage',
+    department_id: 'dept-drainage',
+    is_public: true,
+    reopen_count: 0,
+    updates: ['Complaint submitted'],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00005',
+    citizen_id: 'demo-citizen-1',
+    title: 'Water leakage from public pipe',
+    description:
+      'Continuous water leakage from a public distribution pipe near Sindhanur main cross causing water wastage.',
+    category: 'Water Leakage',
+    status: 'Assigned',
+    priority: 'Medium',
+    area: 'Sindhanur town',
+    taluk: 'Sindhanur',
+    district: 'Raichur',
+    createdAt: agoHours(120),
+    updatedAt: agoHours(24),
+    due_at: aheadHours(12),
+    citizen: 'Demo Citizen',
+    citizenEmail: 'citizen@demo.com',
+    votes: 6,
+    latitude: 15.772,
+    longitude: 76.756,
+    department: 'Water Supply',
+    department_id: 'dept-water',
+    assigned_officer_id: 'off-3',
+    assigned_officer_name: 'Syed Irfan',
+    is_public: true,
+    reopen_count: 0,
+    updates: [
+      'Complaint submitted',
+      'Verified',
+      'Assigned to Water Supply (Syed Irfan)',
+    ],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00006',
+    citizen_id: 'demo-citizen-3',
+    title: 'Broken footpath slabs near bus depot',
+    description:
+      'Multiple concrete footpath slabs are displaced near the Lingasugur depot, creating a tripping hazard.',
+    category: 'Public Infrastructure',
+    status: 'Resolved',
+    priority: 'Medium',
+    area: 'Lingasugur Depot Road',
+    taluk: 'Lingasugur',
+    district: 'Raichur',
+    createdAt: agoHours(240),
+    updatedAt: agoHours(60),
+    resolvedAt: agoHours(60),
+    due_at: agoHours(144),
+    citizen: 'Mahesh Gowda',
+    citizenEmail: 'mahesh@citizen.demo',
+    votes: 5,
+    latitude: 16.158,
+    longitude: 76.521,
+    department: 'Public Works',
+    department_id: 'dept-works',
+    resolution_note: 'Concrete slabs re-laid and leveled.',
+    resolution_verified_at: agoHours(60),
+    is_public: true,
+    reopen_count: 0,
+    updates: [
+      'Complaint submitted',
+      'Assigned to Public Works',
+      'Slabs replaced',
+      'Resolved',
+    ],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00007',
+    citizen_id: 'demo-citizen-4',
+    title: 'Overflowing storm drain near Super Market',
+    description:
+      'Stormwater drain grate is clogged with silt and plastic waste after light rain.',
+    category: 'Drainage / Sewage',
+    status: 'Under Review',
+    priority: 'Medium',
+    area: 'Super Market Road',
+    taluk: 'Kalaburagi',
+    district: 'Kalaburagi',
+    createdAt: agoHours(36),
+    updatedAt: agoHours(24),
+    due_at: aheadHours(12),
+    citizen: 'Priya Deshmukh',
+    citizenEmail: 'priya@citizen.demo',
+    votes: 11,
+    latitude: 17.329,
+    longitude: 76.834,
+    department: 'Drainage & Sewage',
+    department_id: 'dept-drainage',
+    is_public: true,
+    reopen_count: 0,
+    updates: ['Complaint submitted', 'Queued for Kalaburagi review'],
+  }),
+  makeSeedComplaint({
+    id: 'CC-2026-00008',
+    citizen_id: 'demo-citizen-5',
+    title: 'Streetlight outage along Indiranagar 100ft feeder',
+    description:
+      'Three consecutive streetlamps on the eastern lane have failed for four days.',
+    category: 'Streetlight Failure',
+    status: 'In Progress',
+    priority: 'High',
+    area: 'Indiranagar 2nd Stage',
+    taluk: 'Bengaluru East',
+    district: 'Bengaluru Urban',
+    createdAt: agoHours(62),
+    updatedAt: agoHours(8),
+    due_at: agoHours(14),
+    citizen: 'Karthik Rao',
+    citizenEmail: 'karthik@citizen.demo',
+    votes: 14,
+    latitude: 12.978,
+    longitude: 77.64,
+    department: 'Electrical Maintenance',
+    department_id: 'dept-electrical',
+    is_public: true,
+    reopen_count: 0,
+    updates: [
+      'Complaint submitted',
+      'Assigned to Electrical Maintenance',
+      'Cable fault testing underway',
+    ],
+  }),
+];
+
+export const seedNotifications: NotificationRecord[] = [
+  {
+    id: 'notif-1',
+    user_id: 'demo-citizen-1',
+    complaint_id: 'CC-2026-00001',
+    title: 'Repair work started',
+    message: 'CC-2026-00001 (Large pothole near Gandhi Chowk) is now In Progress.',
+    type: 'status',
+    is_read: false,
+    created_at: agoHours(12),
+  },
+  {
+    id: 'notif-2',
+    user_id: 'demo-citizen-1',
+    complaint_id: 'CC-2026-00003',
+    title: 'Issue marked resolved',
+    message: 'CC-2026-00003 has been resolved. Share your feedback on the repair.',
+    type: 'status',
+    is_read: false,
+    created_at: agoHours(36),
+  },
+  {
+    id: 'notif-3',
+    user_id: 'demo-citizen-1',
+    complaint_id: 'CC-2026-00005',
+    title: 'Officer assigned',
+    message: 'Syed Irfan (Water Supply) was assigned to CC-2026-00005.',
+    type: 'assignment',
+    is_read: true,
+    created_at: agoHours(24),
+  },
+];
+
+export const seedActivityLogs: ActivityLogRecord[] = [
+  {
+    id: 'log-1',
+    admin_id: 'demo-admin-1',
+    admin_name: 'Civic Administrator',
+    action: 'ASSIGN_OFFICER',
+    entity_type: 'complaint',
+    entity_id: 'CC-2026-00001',
+    details: { officer: 'Ramesh Kulkarni', department: 'Road Maintenance' },
+    created_at: agoHours(40),
+  },
+  {
+    id: 'log-2',
+    admin_id: 'demo-admin-1',
+    admin_name: 'Civic Administrator',
+    action: 'VERIFY_RESOLUTION',
+    entity_type: 'complaint',
+    entity_id: 'CC-2026-00003',
+    details: { status: 'Resolved', note: 'Replaced faulty LED driver' },
+    created_at: agoHours(36),
+  },
+];
+
+--- FILE: src\lib\geo-privacy.ts ---
+import type { Complaint } from './types';
+
+/**
+ * Masks exact residential/submission coordinates for public map display.
+ * Rounds to 2 decimal places (~1.1 km grid) with a deterministic sub-grid
+ * offset derived from the complaint ID so markers don't stack on one point
+ * while never exposing exact doorstep coordinates publicly.
+ */
+export function maskPublicCoordinates(
+  latitude: number,
+  longitude: number,
+  seedKey: string
+): { publicLatitude: number; publicLongitude: number } {
+  const baseLat = Math.round(latitude * 100) / 100;
+  const baseLng = Math.round(longitude * 100) / 100;
+
+  let hash = 0;
+  for (let i = 0; i < seedKey.length; i += 1) {
+    hash = (hash * 31 + seedKey.charCodeAt(i)) | 0;
+  }
+  const latOffset = (((hash & 0xff) / 255) - 0.5) * 0.008;
+  const lngOffset = ((((hash >> 8) & 0xff) / 255) - 0.5) * 0.008;
+
+  return {
+    publicLatitude: Number((baseLat + latOffset).toFixed(4)),
+    publicLongitude: Number((baseLng + lngOffset).toFixed(4)),
+  };
+}
+
+/**
+ * Checks whether a coordinate pair falls within Karnataka's approximate geographic bounds.
+ */
+export function isWithinKarnatakaBounds(latitude: number, longitude: number): boolean {
+  return latitude >= 11.4 && latitude <= 18.6 && longitude >= 73.8 && longitude <= 78.7;
+}
+
+/**
+ * Haversine distance in kilometers between two lat/lng points.
+ */
+export function distanceKm(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const R = 6371;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function normalizeWords(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 2)
+  );
+}
+
+/**
+ * Finds open complaints that look like potential duplicates based on
+ * same category + same district/taluk + either close proximity (<= 0.75 km)
+ * or strong title/locality keyword overlap.
+ */
+export function findPotentialDuplicates(
+  candidate: {
+    title: string;
+    category: string;
+    district: string;
+    taluk: string;
+    area: string;
+    latitude: number;
+    longitude: number;
+  },
+  existing: Complaint[]
+): Complaint[] {
+  const titleWords = normalizeWords(candidate.title);
+  const areaLower = candidate.area.trim().toLowerCase();
+
+  return existing
+    .filter((item) => {
+      if (item.status === 'Rejected' || item.status === 'Resolved') return false;
+      if (item.category !== candidate.category) return false;
+      if (item.district !== candidate.district) return false;
+
+      const dist = distanceKm(
+        candidate.latitude,
+        candidate.longitude,
+        item.latitude ?? item.public_latitude,
+        item.longitude ?? item.public_longitude
+      );
+      if (dist <= 0.75) return true;
+
+      const itemTitleWords = normalizeWords(item.title);
+      let shared = 0;
+      for (const word of titleWords) {
+        if (itemTitleWords.has(word)) shared += 1;
+      }
+      const sameArea =
+        areaLower.length >= 3 && item.area.toLowerCase().includes(areaLower);
+      return (sameArea && item.taluk === candidate.taluk) || shared >= 2;
+    })
+    .slice(0, 3);
+}
+
+--- FILE: src\lib\karnataka-data.ts ---
+import type { Category, DistrictRecord } from './types';
+
+export const KARNATAKA_DISTRICTS: DistrictRecord[] = [
+  {
+    name: 'Bagalkot',
+    code: 'KA-BGK',
+    state: 'Karnataka',
+    center_lat: 16.185,
+    center_lng: 75.696,
+    taluks: ['Bagalkot', 'Badami', 'Bilagi', 'Guledgudda', 'Hungund', 'Ilkal', 'Jamkhandi', 'Mudhol', 'Rabkavi Banhatti'],
+  },
+  {
+    name: 'Ballari',
+    code: 'KA-BLR',
+    state: 'Karnataka',
+    center_lat: 15.139,
+    center_lng: 76.921,
+    taluks: ['Ballari', 'Kampli', 'Kurugodu', 'Sandur', 'Siruguppa'],
+  },
+  {
+    name: 'Belagavi',
+    code: 'KA-BGM',
+    state: 'Karnataka',
+    center_lat: 15.849,
+    center_lng: 74.497,
+    taluks: ['Belagavi', 'Athani', 'Bailhongal', 'Chikkodi', 'Gokak', 'Hukkeri', 'Kagwad', 'Khanapur', 'Kittur', 'Mudalagi', 'Nippani', 'Raibag', 'Ramdurg', 'Saundatti', 'Yaragatti'],
+  },
+  {
+    name: 'Bengaluru Rural',
+    code: 'KA-BRU',
+    state: 'Karnataka',
+    center_lat: 13.284,
+    center_lng: 77.551,
+    taluks: ['Devanahalli', 'Doddaballapura', 'Hosakote', 'Nelamangala'],
+  },
+  {
+    name: 'Bengaluru Urban',
+    code: 'KA-BLR-U',
+    state: 'Karnataka',
+    center_lat: 12.972,
+    center_lng: 77.594,
+    taluks: ['Bengaluru North', 'Bengaluru South', 'Bengaluru East', 'Yelahanka', 'Anekal'],
+  },
+  {
+    name: 'Bidar',
+    code: 'KA-BDR',
+    state: 'Karnataka',
+    center_lat: 17.913,
+    center_lng: 77.519,
+    taluks: ['Bidar', 'Aurad', 'Basavakalyan', 'Bhalki', 'Chitgoppa', 'Hulsoor', 'Humnabad', 'Kamalnagar'],
+  },
+  {
+    name: 'Chamarajanagar',
+    code: 'KA-CMR',
+    state: 'Karnataka',
+    center_lat: 11.926,
+    center_lng: 76.943,
+    taluks: ['Chamarajanagar', 'Gundlupet', 'Hanur', 'Kollegal', 'Yelandur'],
+  },
+  {
+    name: 'Chikkaballapura',
+    code: 'KA-CKB',
+    state: 'Karnataka',
+    center_lat: 13.435,
+    center_lng: 77.731,
+    taluks: ['Chikkaballapura', 'Bagepalli', 'Chelur', 'Chintamani', 'Gauribidanur', 'Gudibande', 'Sidlaghatta'],
+  },
+  {
+    name: 'Chikkamagaluru',
+    code: 'KA-CKM',
+    state: 'Karnataka',
+    center_lat: 13.316,
+    center_lng: 75.772,
+    taluks: ['Chikkamagaluru', 'Ajjampura', 'Kadur', 'Kalasa', 'Koppa', 'Mudigere', 'Narasimharajapura', 'Sringeri', 'Tarikere'],
+  },
+  {
+    name: 'Chitradurga',
+    code: 'KA-CTA',
+    state: 'Karnataka',
+    center_lat: 14.225,
+    center_lng: 76.398,
+    taluks: ['Chitradurga', 'Challakere', 'Hiriyur', 'Holalkere', 'Hosadurga', 'Molakalmuru'],
+  },
+  {
+    name: 'Dakshina Kannada',
+    code: 'KA-DKD',
+    state: 'Karnataka',
+    center_lat: 12.87,
+    center_lng: 74.88,
+    taluks: ['Mangaluru', 'Bantwal', 'Belthangady', 'Kadaba', 'Moodabidri', 'Mulki', 'Puttur', 'Sullia', 'Ullal'],
+  },
+  {
+    name: 'Davanagere',
+    code: 'KA-DVG',
+    state: 'Karnataka',
+    center_lat: 14.466,
+    center_lng: 75.921,
+    taluks: ['Davanagere', 'Channagiri', 'Harihara', 'Honnali', 'Jagaluru', 'Nyamati'],
+  },
+  {
+    name: 'Dharwad',
+    code: 'KA-DWR',
+    state: 'Karnataka',
+    center_lat: 15.458,
+    center_lng: 75.007,
+    taluks: ['Dharwad', 'Alnavar', 'Annigeri', 'Hubballi', 'Hubballi City', 'Kalghatgi', 'Kundgol', 'Navalgund'],
+  },
+  {
+    name: 'Gadag',
+    code: 'KA-GDG',
+    state: 'Karnataka',
+    center_lat: 15.429,
+    center_lng: 75.629,
+    taluks: ['Gadag', 'Gajendragad', 'Lakshmeshwar', 'Mundargi', 'Nargund', 'Ron', 'Shirahatti'],
+  },
+  {
+    name: 'Hassan',
+    code: 'KA-HSN',
+    state: 'Karnataka',
+    center_lat: 13.007,
+    center_lng: 76.096,
+    taluks: ['Hassan', 'Alur', 'Arkalgud', 'Arsikere', 'Belur', 'Channarayapatna', 'Holenarasipura', 'Sakleshpur'],
+  },
+  {
+    name: 'Haveri',
+    code: 'KA-HVR',
+    state: 'Karnataka',
+    center_lat: 14.795,
+    center_lng: 75.399,
+    taluks: ['Haveri', 'Byadgi', 'Hanagal', 'Hirekerur', 'Ranebennur', 'Rattihalli', 'Savanur', 'Shiggaon'],
+  },
+  {
+    name: 'Kalaburagi',
+    code: 'KA-KLB',
+    state: 'Karnataka',
+    center_lat: 17.329,
+    center_lng: 76.834,
+    taluks: ['Kalaburagi', 'Afzalpur', 'Aland', 'Chincholi', 'Chittapur', 'Jevargi', 'Kalagi', 'Kamalapur', 'Sedam', 'Shahabad', 'Yedrami'],
+  },
+  {
+    name: 'Kodagu',
+    code: 'KA-KDG',
+    state: 'Karnataka',
+    center_lat: 12.424,
+    center_lng: 75.738,
+    taluks: ['Madikeri', 'Kushalnagar', 'Ponnampet', 'Somwarpet', 'Virajpet'],
+  },
+  {
+    name: 'Kolar',
+    code: 'KA-KLR',
+    state: 'Karnataka',
+    center_lat: 13.136,
+    center_lng: 78.129,
+    taluks: ['Kolar', 'Bangarapet', 'KGF (Robertsonpet)', 'Malur', 'Mulbagal', 'Srinivaspur'],
+  },
+  {
+    name: 'Koppal',
+    code: 'KA-KPL',
+    state: 'Karnataka',
+    center_lat: 15.354,
+    center_lng: 76.154,
+    taluks: ['Koppal', 'Gangavathi', 'Kanakagiri', 'Karatagi', 'Kukanoor', 'Kushtagi', 'Yelburga'],
+  },
+  {
+    name: 'Mandya',
+    code: 'KA-MDY',
+    state: 'Karnataka',
+    center_lat: 12.522,
+    center_lng: 76.895,
+    taluks: ['Mandya', 'Krishnarajpet', 'Maddur', 'Malavalli', 'Nagamangala', 'Pandavapura', 'Srirangapatna'],
+  },
+  {
+    name: 'Mysuru',
+    code: 'KA-MYS',
+    state: 'Karnataka',
+    center_lat: 12.296,
+    center_lng: 76.639,
+    taluks: ['Mysuru', 'Heggadadevankote', 'Hunsur', 'Krishnarajanagara', 'Nanjangud', 'Periyapatna', 'Saligrama', 'Saragur', 'T. Narasipura'],
+  },
+  {
+    name: 'Raichur',
+    code: 'KA-RCR',
+    state: 'Karnataka',
+    center_lat: 16.2076,
+    center_lng: 77.3463,
+    taluks: ['Raichur', 'Devadurga', 'Lingasugur', 'Manvi', 'Maski', 'Sindhanur', 'Sirwar'],
+  },
+  {
+    name: 'Ramanagara',
+    code: 'KA-RMG',
+    state: 'Karnataka',
+    center_lat: 12.715,
+    center_lng: 77.281,
+    taluks: ['Ramanagara', 'Channapatna', 'Harohalli', 'Kanakapura', 'Magadi'],
+  },
+  {
+    name: 'Shivamogga',
+    code: 'KA-SMG',
+    state: 'Karnataka',
+    center_lat: 13.929,
+    center_lng: 75.568,
+    taluks: ['Shivamogga', 'Bhadravati', 'Hosanagara', 'Sagar', 'Shikaripura', 'Soraba', 'Thirthahalli'],
+  },
+  {
+    name: 'Tumakuru',
+    code: 'KA-TMK',
+    state: 'Karnataka',
+    center_lat: 13.341,
+    center_lng: 77.101,
+    taluks: ['Tumakuru', 'Chikkanayakanahalli', 'Gubbi', 'Koratagere', 'Kunigal', 'Madhugiri', 'Pavagada', 'Sira', 'Tiptur', 'Turuvekere'],
+  },
+  {
+    name: 'Udupi',
+    code: 'KA-UDP',
+    state: 'Karnataka',
+    center_lat: 13.341,
+    center_lng: 74.742,
+    taluks: ['Udupi', 'Brahmavar', 'Byndoor', 'Hebri', 'Kapu', 'Karkala', 'Kundapura'],
+  },
+  {
+    name: 'Uttara Kannada',
+    code: 'KA-UTK',
+    state: 'Karnataka',
+    center_lat: 14.818,
+    center_lng: 74.135,
+    taluks: ['Karwar', 'Ankola', 'Bhatkal', 'Dandeli', 'Haliyal', 'Honnavar', 'Joida', 'Kumta', 'Mundgod', 'Siddapur', 'Sirsi', 'Yellapur'],
+  },
+  {
+    name: 'Vijayapura',
+    code: 'KA-VJP',
+    state: 'Karnataka',
+    center_lat: 16.83,
+    center_lng: 75.71,
+    taluks: ['Vijayapura', 'Almel', 'Babaleshwar', 'Basavana Bagewadi', 'Chadchan', 'Devara Hipparagi', 'Indi', 'Kolhar', 'Muddebihal', 'Nidagundi', 'Sindagi', 'Talikoti', 'Tikota'],
+  },
+  {
+    name: 'Vijayanagara',
+    code: 'KA-VJN',
+    state: 'Karnataka',
+    center_lat: 15.335,
+    center_lng: 76.46,
+    taluks: ['Hosapete', 'Hagaribommanahalli', 'Harapanahalli', 'Hoovina Hadagali', 'Kotturu', 'Kudligi'],
+  },
+  {
+    name: 'Yadgir',
+    code: 'KA-YDG',
+    state: 'Karnataka',
+    center_lat: 16.77,
+    center_lng: 77.137,
+    taluks: ['Yadgir', 'Gurmitkal', 'Hunasagi', 'Shahapur', 'Shorapur', 'Wadagera'],
+  },
+];
+
+export const RAICHUR_TALUK_CENTERS: Record<string, { lat: number; lng: number; localities: string[] }> = {
+  Raichur: {
+    lat: 16.2076,
+    lng: 77.3463,
+    localities: ['Gandhi Chowk', 'Station Road', 'Main Market', 'Nijalingappa Colony', 'Jawahar Nagar', 'Lingasugur Road', 'Yermarus'],
+  },
+  Manvi: {
+    lat: 15.991,
+    lng: 77.05,
+    localities: ['Manvi Bus Stand', 'Pothnal', 'Kallur', 'Kurdi', 'Rajoli Banda'],
+  },
+  Sindhanur: {
+    lat: 15.772,
+    lng: 76.756,
+    localities: ['Sindhanur Town', 'Turvihal', 'Jawalgera', 'Dhadesugur', 'Gunjahalli'],
+  },
+  Lingasugur: {
+    lat: 16.158,
+    lng: 76.521,
+    localities: ['Lingasugur Town', 'Hutti', 'Mudgal', 'Gurugunta'],
+  },
+  Devadurga: {
+    lat: 16.422,
+    lng: 76.935,
+    localities: ['Devadurga Town', 'Gabbur', 'Jalahalli', 'Arakera'],
+  },
+  Maski: {
+    lat: 15.963,
+    lng: 76.654,
+    localities: ['Maski Town', 'Balganur', 'Pamankallur'],
+  },
+  Sirwar: {
+    lat: 16.169,
+    lng: 77.022,
+    localities: ['Sirwar Town', 'Kavital', 'Mallat'],
+  },
+};
+
+export const districts = KARNATAKA_DISTRICTS.map((d) => d.name);
+
+export const taluksByDistrict: Record<string, string[]> = Object.fromEntries(
+  KARNATAKA_DISTRICTS.map((d) => [d.name, d.taluks])
+);
+
+export const districtCenters: Record<string, { lat: number; lng: number }> = Object.fromEntries(
+  KARNATAKA_DISTRICTS.map((d) => [d.name, { lat: d.center_lat, lng: d.center_lng }])
+);
+
+export const categories: Category[] = [
+  'Pothole / Road Damage',
+  'Garbage / Waste',
+  'Streetlight Failure',
+  'Drainage / Sewage',
+  'Water Leakage',
+  'Public Infrastructure',
+  'Other',
+];
+
+export const departmentsByCategory: Record<Category, string> = {
+  'Pothole / Road Damage': 'Road Maintenance',
+  'Garbage / Waste': 'Sanitation',
+  'Streetlight Failure': 'Electrical Maintenance',
+  'Drainage / Sewage': 'Drainage & Sewage',
+  'Water Leakage': 'Water Supply',
+  'Public Infrastructure': 'Public Works',
+  Other: 'General Civic Services',
+};
+
+--- FILE: src\lib\rate-limit.ts ---
+interface Bucket {
+  count: number;
+  resetAt: number;
+}
+
+const buckets = new Map<string, Bucket>();
+
+export interface RateLimitResult {
+  allowed: boolean;
+  remaining: number;
+  resetAt: number;
+}
+
+/**
+ * Lightweight sliding/fixed-window in-memory rate limiter for API routes.
+ * Note: Per-instance in serverless deployments; complements database/auth controls.
+ */
+export function checkRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number
+): RateLimitResult {
+  const now = Date.now();
+  const current = buckets.get(key);
+
+  if (!current || now >= current.resetAt) {
+    const resetAt = now + windowMs;
+    buckets.set(key, { count: 1, resetAt });
+    return { allowed: true, remaining: Math.max(0, limit - 1), resetAt };
+  }
+
+  if (current.count >= limit) {
+    return { allowed: false, remaining: 0, resetAt: current.resetAt };
+  }
+
+  current.count += 1;
+  return {
+    allowed: true,
+    remaining: Math.max(0, limit - current.count),
+    resetAt: current.resetAt,
+  };
+}
+
+export function resetRateLimitsForTest() {
+  buckets.clear();
+}
+
+--- FILE: src\lib\store.ts ---
+import type {
+  ActivityLogRecord,
+  Complaint,
+  Department,
+  NotificationRecord,
+  Officer,
+  Profile,
+  Status,
+} from './types';
+import {
+  seedActivityLogs,
+  seedComplaints,
+  seedDepartments,
+  seedNotifications,
+  seedOfficers,
+} from './data';
+
+const KEYS = {
+  complaints: 'civicconnect_complaints_v2',
+  departments: 'civicconnect_departments_v2',
+  officers: 'civicconnect_officers_v2',
+  notifications: 'civicconnect_notifications_v2',
+  activityLogs: 'civicconnect_logs_v2',
+  votes: 'civicconnect_votes_v2',
+  profile: 'civicconnect_demo_profile_v2',
+};
+
+function readStorage<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorage<T>(key: string, value: T) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore quota errors in local preview mode
+  }
+}
+
+export function loadComplaints(): Complaint[] {
+  return readStorage<Complaint[]>(KEYS.complaints, seedComplaints);
+}
+
+export function saveComplaints(items: Complaint[]) {
+  writeStorage(KEYS.complaints, items);
+}
+
+export function addComplaint(item: Complaint): Complaint {
+  const all = loadComplaints();
+  all.unshift(item);
+  saveComplaints(all);
+  return item;
+}
+
+export function updateComplaint(
+  id: string,
+  status: Status,
+  extra?: Partial<Complaint>
+): Complaint[] {
+  const all = loadComplaints().map((c) =>
+    c.id === id
+      ? {
+          ...c,
+          ...extra,
+          status,
+          updatedAt: new Date().toISOString(),
+          resolvedAt:
+            status === 'Resolved'
+              ? extra?.resolvedAt || new Date().toISOString()
+              : c.resolvedAt,
+          updates: [
+            ...c.updates,
+            `Status changed to ${status} Â· ${new Date().toLocaleString('en-IN')}`,
+          ],
+        }
+      : c
+  );
+  saveComplaints(all);
+  return all;
+}
+
+export function nextComplaintId(): string {
+  const all = loadComplaints();
+  const max = all.reduce(
+    (m, c) => Math.max(m, Number(c.id.split('-').at(-1)) || 0),
+    0
+  );
+  return `CC-${new Date().getFullYear()}-${String(max + 1).padStart(5, '0')}`;
+}
+
+export function loadDepartments(): Department[] {
+  return readStorage<Department[]>(KEYS.departments, seedDepartments);
+}
+
+export function saveDepartments(items: Department[]) {
+  writeStorage(KEYS.departments, items);
+}
+
+export function loadOfficers(): Officer[] {
+  return readStorage<Officer[]>(KEYS.officers, seedOfficers);
+}
+
+export function saveOfficers(items: Officer[]) {
+  writeStorage(KEYS.officers, items);
+}
+
+export function loadNotifications(): NotificationRecord[] {
+  return readStorage<NotificationRecord[]>(KEYS.notifications, seedNotifications);
+}
+
+export function saveNotifications(items: NotificationRecord[]) {
+  writeStorage(KEYS.notifications, items);
+}
+
+export function loadActivityLogs(): ActivityLogRecord[] {
+  return readStorage<ActivityLogRecord[]>(KEYS.activityLogs, seedActivityLogs);
+}
+
+export function appendActivityLog(entry: ActivityLogRecord) {
+  const all = loadActivityLogs();
+  all.unshift(entry);
+  saveActivityLogs(all.slice(0, 200));
+}
+
+export function saveActivityLogs(items: ActivityLogRecord[]) {
+  writeStorage(KEYS.activityLogs, items);
+}
+
+export function loadUserVotes(userKey: string): string[] {
+  const map = readStorage<Record<string, string[]>>(KEYS.votes, {});
+  return map[userKey] || [];
+}
+
+export function toggleUserVote(userKey: string, complaintId: string): {
+  voted: boolean;
+  complaints: Complaint[];
+} {
+  const map = readStorage<Record<string, string[]>>(KEYS.votes, {});
+  const userVotes = new Set(map[userKey] || []);
+  const alreadyVoted = userVotes.has(complaintId);
+
+  if (alreadyVoted) {
+    userVotes.delete(complaintId);
+  } else {
+    userVotes.add(complaintId);
+  }
+  map[userKey] = Array.from(userVotes);
+  writeStorage(KEYS.votes, map);
+
+  const complaints = loadComplaints().map((c) =>
+    c.id === complaintId
+      ? { ...c, votes: Math.max(0, c.votes + (alreadyVoted ? -1 : 1)) }
+      : c
+  );
+  saveComplaints(complaints);
+
+  return { voted: !alreadyVoted, complaints };
+}
+
+export const defaultDemoProfile: Profile = {
+  id: 'demo-citizen-1',
+  full_name: 'Demo Citizen',
+  email: 'citizen@demo.com',
+  phone: '+91 98450 00001',
+  role: 'citizen',
+  district: 'Raichur',
+  taluk: 'Raichur',
+  locality: 'Gandhi Chowk',
+  is_active: true,
+  created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
+};
+
+export function loadDemoProfile(): Profile {
+  return readStorage<Profile>(KEYS.profile, defaultDemoProfile);
+}
+
+export function saveDemoProfile(profile: Profile) {
+  writeStorage(KEYS.profile, profile);
+}
+
+--- FILE: src\lib\supabase.ts ---
+import { createClient } from '@supabase/supabase-js';
+import { hasLiveSupabaseEnv } from './auth-helpers';
+
+const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+export const isSupabaseConfigured = hasLiveSupabaseEnv();
+export const supabase =
+  isSupabaseConfigured && url && key ? createClient(url, key) : null;
+
+--- FILE: src\lib\types.ts ---
+export type UserRole =
+  | 'citizen'
+  | 'officer'
+  | 'department_admin'
+  | 'super_admin'
+  | 'admin';
+
+export type Status =
+  | 'Submitted'
+  | 'Under Review'
+  | 'Assigned'
+  | 'In Progress'
+  | 'Resolved'
+  | 'Rejected'
+  | 'Reopened';
+
+export type Priority = 'Low' | 'Medium' | 'High' | 'Critical';
+
+export type Category =
+  | 'Pothole / Road Damage'
+  | 'Garbage / Waste'
+  | 'Streetlight Failure'
+  | 'Drainage / Sewage'
+  | 'Water Leakage'
+  | 'Public Infrastructure'
+  | 'Other';
+
+export interface Profile {
+  id: string;
+  full_name: string;
+  email: string;
+  phone: string | null;
+  role: UserRole;
+  district: string;
+  taluk: string | null;
+  locality: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Department {
+  id: string;
+  name: string;
+  code: string;
+  description: string | null;
+  sla_hours: number;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface Officer {
+  id: string;
+  profile_id: string;
+  department_id: string;
+  employee_code: string;
+  designation: string;
+  district: string;
+  taluk: string | null;
+  is_active: boolean;
+  full_name?: string;
+  email?: string;
+  department_name?: string;
+  created_at: string;
+}
+
+export interface DistrictRecord {
+  id?: string;
+  name: string;
+  code: string;
+  state: 'Karnataka';
+  center_lat: number;
+  center_lng: number;
+  taluks: string[];
+}
+
+export interface ComplaintImage {
+  id: string;
+  complaint_id: string;
+  uploaded_by: string;
+  storage_path: string;
+  image_type: 'before' | 'after';
+  signed_url?: string;
+  created_at: string;
+}
+
+export interface StatusHistoryItem {
+  id: string;
+  complaint_id: string;
+  changed_by: string | null;
+  changed_by_name?: string;
+  old_status: Status | null;
+  new_status: Status;
+  note: string | null;
+  created_at: string;
+}
+
+export interface ComplaintComment {
+  id: string;
+  complaint_id: string;
+  author_id: string;
+  author_name?: string;
+  author_role?: UserRole;
+  message: string;
+  is_internal: boolean;
+  created_at: string;
+}
+
+export interface AssignmentRecord {
+  id: string;
+  complaint_id: string;
+  department_id: string;
+  department_name?: string;
+  officer_id: string | null;
+  officer_name?: string;
+  assigned_by: string;
+  status: 'Active' | 'Reassigned' | 'Completed';
+  notes: string | null;
+  due_at: string | null;
+  created_at: string;
+}
+
+export interface FeedbackRecord {
+  id: string;
+  complaint_id: string;
+  citizen_id: string;
+  rating: number;
+  comment: string | null;
+  was_resolved_satisfactorily: boolean;
+  created_at: string;
+}
+
+export interface NotificationRecord {
+  id: string;
+  user_id: string;
+  complaint_id: string | null;
+  title: string;
+  message: string;
+  type: 'status' | 'assignment' | 'comment' | 'system';
+  is_read: boolean;
+  created_at: string;
+}
+
+export interface ActivityLogRecord {
+  id: string;
+  admin_id: string;
+  admin_name?: string;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface Complaint {
+  id: string;
+  complaint_number: string;
+  citizen_id?: string;
+  title: string;
+  description: string;
+  category: Category;
+  status: Status;
+  priority: Priority;
+  state?: string;
+  district: string;
+  taluk: string;
+  area: string;
+  department: string;
+  department_id?: string | null;
+  assigned_officer_id?: string | null;
+  assigned_officer_name?: string | null;
+  citizen?: string;
+  citizenEmail?: string;
+  votes: number;
+  has_voted?: boolean;
+  latitude: number;
+  longitude: number;
+  public_latitude: number;
+  public_longitude: number;
+  is_public?: boolean;
+  rejection_reason?: string | null;
+  resolution_note?: string | null;
+  resolution_verified_by?: string | null;
+  resolution_verified_at?: string | null;
+  reopen_count?: number;
+  reopen_reason?: string | null;
+  due_at?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+  resolvedAt?: string | null;
+  image?: string;
+  resolutionImage?: string;
+  images?: ComplaintImage[];
+  updates: string[];
+  history?: StatusHistoryItem[];
+  comments?: ComplaintComment[];
+  feedback?: FeedbackRecord | null;
+}
+
+export interface AnalyticsSummary {
+  total: number;
+  pending: number;
+  inProgress: number;
+  resolved: number;
+  rejected: number;
+  reopened: number;
+  overdue: number;
+  avgResolutionHours: number | null;
+  byStatus: { status: Status; count: number }[];
+  byCategory: { category: Category; count: number }[];
+  byDistrict: { district: string; count: number; resolved: number }[];
+  byDepartment: { department: string; total: number; resolved: number; overdue: number }[];
+  trends: { date: string; submitted: number; resolved: number }[];
+}
+
+--- FILE: src\lib\validation.ts ---
+import { z } from 'zod';
+import { categories, districts, taluksByDistrict } from './karnataka-data';
+import { isWithinKarnatakaBounds } from './geo-privacy';
+
+export const STATUS_VALUES = [
+  'Submitted',
+  'Under Review',
+  'Assigned',
+  'In Progress',
+  'Resolved',
+  'Rejected',
+  'Reopened',
+] as const;
+
+export const PRIORITY_VALUES = ['Low', 'Medium', 'High', 'Critical'] as const;
+
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+] as const;
+
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+
+export const complaintCreateSchema = z
+  .object({
+    title: z
+      .string()
+      .trim()
+      .min(5, 'Title must be at least 5 characters.')
+      .max(100, 'Title must be 100 characters or fewer.'),
+    description: z
+      .string()
+      .trim()
+      .min(15, 'Description must be at least 15 characters.')
+      .max(2000, 'Description must be 2000 characters or fewer.'),
+    category: z.enum(categories as [string, ...string[]]),
+    priority: z.enum(PRIORITY_VALUES).default('Medium'),
+    district: z.string().trim().refine((val) => districts.includes(val), {
+      message: 'Please select a valid Karnataka district.',
+    }),
+    taluk: z.string().trim().min(2, 'Taluk is required.').max(80),
+    area: z
+      .string()
+      .trim()
+      .min(3, 'Locality or landmark must be at least 3 characters.')
+      .max(180),
+    latitude: z.coerce.number().min(-90).max(90),
+    longitude: z.coerce.number().min(-180).max(180),
+    is_public: z.boolean().optional().default(true),
+  })
+  .superRefine((data, ctx) => {
+    const validTaluks = taluksByDistrict[data.district] || [];
+    if (
+      validTaluks.length > 0 &&
+      !validTaluks.includes(data.taluk) &&
+      data.taluk !== 'Other / not listed'
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['taluk'],
+        message: `Taluk "${data.taluk}" does not belong to ${data.district} district.`,
+      });
+    }
+    if (!isWithinKarnatakaBounds(data.latitude, data.longitude)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['latitude'],
+        message: 'Selected coordinates must fall within Karnataka boundaries.',
+      });
+    }
+  });
+
+export const complaintAdminUpdateSchema = z
+  .object({
+    status: z.enum(STATUS_VALUES).optional(),
+    priority: z.enum(PRIORITY_VALUES).optional(),
+    department_id: z.string().uuid().nullable().optional(),
+    assigned_officer_id: z.string().uuid().nullable().optional(),
+    note: z.string().trim().max(500).optional(),
+    rejection_reason: z.string().trim().max(500).nullable().optional(),
+    resolution_note: z.string().trim().max(1000).nullable().optional(),
+    verify_resolution: z.boolean().optional(),
+    due_at: z.string().datetime().nullable().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.status === 'Rejected' &&
+      (!data.rejection_reason || data.rejection_reason.trim().length < 5)
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['rejection_reason'],
+        message: 'A rejection reason (at least 5 characters) is required when rejecting.',
+      });
+    }
+  });
+
+export const complaintReopenSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(10, 'Please explain why this issue needs to be reopened (min 10 chars).')
+    .max(500),
+});
+
+export const commentCreateSchema = z.object({
+  message: z
+    .string()
+    .trim()
+    .min(1, 'Comment cannot be empty.')
+    .max(1000, 'Comment cannot exceed 1000 characters.'),
+  is_internal: z.boolean().optional().default(false),
+});
+
+export const feedbackCreateSchema = z.object({
+  rating: z.coerce.number().int().min(1).max(5),
+  comment: z.string().trim().max(1000).optional().default(''),
+  was_resolved_satisfactorily: z.boolean().optional().default(true),
+});
+
+export const profileUpdateSchema = z.object({
+  full_name: z.string().trim().min(2, 'Full name is required.').max(120),
+  phone: z
+    .string()
+    .trim()
+    .regex(/^[0-9+\-\s]{7,20}$/, 'Enter a valid phone number.')
+    .or(z.literal(''))
+    .nullable()
+    .optional(),
+  district: z.string().trim().refine((v) => districts.includes(v), {
+    message: 'Select a valid Karnataka district.',
+  }),
+  taluk: z.string().trim().max(80).nullable().optional(),
+  locality: z.string().trim().max(180).nullable().optional(),
+});
+
+export const departmentSchema = z.object({
+  name: z.string().trim().min(2).max(100),
+  code: z.string().trim().min(2).max(20),
+  description: z.string().trim().max(400).nullable().optional(),
+  sla_hours: z.coerce.number().int().min(4).max(720).default(72),
+  is_active: z.boolean().optional().default(true),
+});
+
+export const officerCreateSchema = z.object({
+  email: z.string().trim().email('Enter a valid staff email address.'),
+  department_id: z.string().uuid('Select a valid department.'),
+  employee_code: z.string().trim().min(2).max(30),
+  designation: z.string().trim().min(2).max(80),
+  district: z.string().trim().refine((v) => districts.includes(v), {
+    message: 'Select a valid Karnataka district.',
+  }),
+  taluk: z.string().trim().max(80).nullable().optional(),
+  role: z.enum(['officer', 'department_admin']).default('officer'),
+});
+
+/**
+ * Validates image MIME type, size, and binary magic bytes (JPEG/PNG/WEBP)
+ * to prevent spoofed file extensions or oversized payloads.
+ */
+export function validateImageBuffer(
+  buffer: Uint8Array,
+  declaredMime: string
+): { ok: true; ext: 'jpg' | 'png' | 'webp' } | { ok: false; error: string } {
+  if (buffer.byteLength === 0) {
+    return { ok: false, error: 'Uploaded file is empty.' };
+  }
+  if (buffer.byteLength > MAX_IMAGE_BYTES) {
+    return { ok: false, error: 'Image must be 5 MB or smaller.' };
+  }
+  if (
+    !ALLOWED_IMAGE_MIME_TYPES.includes(
+      declaredMime as (typeof ALLOWED_IMAGE_MIME_TYPES)[number]
+    )
+  ) {
+    return { ok: false, error: 'Only JPG, PNG, and WEBP images are allowed.' };
+  }
+
+  const isJpeg =
+    buffer.length >= 3 &&
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff;
+  const isPng =
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a;
+  const isWebp =
+    buffer.length >= 12 &&
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50;
+
+  if (declaredMime === 'image/jpeg' && isJpeg) return { ok: true, ext: 'jpg' };
+  if (declaredMime === 'image/png' && isPng) return { ok: true, ext: 'png' };
+  if (declaredMime === 'image/webp' && isWebp) return { ok: true, ext: 'webp' };
+
+  return {
+    ok: false,
+    error: 'File contents do not match the declared image format.',
+  };
+}
+
+--- FILE: src\lib\supabase\client.ts ---
+import { createBrowserClient } from '@supabase/ssr';
+import { hasLiveSupabaseEnv } from '@/lib/auth-helpers';
+
+export function createBrowserSupabaseClient() {
+  if (!hasLiveSupabaseEnv()) {
+    return null;
+  }
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+  );
+}
+
+--- FILE: src\lib\supabase\middleware.ts ---
+import { createServerClient } from '@supabase/ssr';
+import { NextResponse, type NextRequest } from 'next/server';
+import { hasLiveSupabaseEnv, isStaffRole } from '@/lib/auth-helpers';
+
+const PROTECTED_CITIZEN_PREFIXES = ['/citizen', '/notifications'];
+const PROTECTED_ADMIN_PREFIXES = ['/admin'];
+
+export async function updateSession(request: NextRequest) {
+  let supabaseResponse = NextResponse.next({ request });
+
+  if (!hasLiveSupabaseEnv()) {
+    return supabaseResponse;
+  }
+
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return request.cookies.getAll();
+        },
+        setAll(cookiesToSet) {
+          cookiesToSet.forEach(({ name, value }) =>
+            request.cookies.set(name, value)
+          );
+          supabaseResponse = NextResponse.next({ request });
+          cookiesToSet.forEach(({ name, value, options }) =>
+            supabaseResponse.cookies.set(name, value, options)
+          );
+        },
+      },
+    }
+  );
+
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  const pathname = request.nextUrl.pathname;
+  const needsAdmin = PROTECTED_ADMIN_PREFIXES.some((p) =>
+    pathname.startsWith(p)
+  );
+  const needsCitizen = PROTECTED_CITIZEN_PREFIXES.some((p) =>
+    pathname.startsWith(p)
+  );
+
+  if ((needsAdmin || needsCitizen) && !user) {
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = '/auth/login';
+    loginUrl.searchParams.set('next', pathname);
+    return NextResponse.redirect(loginUrl);
+  }
+
+  if (needsAdmin && user) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('role, is_active')
+      .eq('id', user.id)
+      .maybeSingle();
+
+    if (!profile || profile.is_active === false || !isStaffRole(profile.role)) {
+      const deniedUrl = request.nextUrl.clone();
+      deniedUrl.pathname = '/';
+      deniedUrl.searchParams.set('error', 'admin_access_required');
+      return NextResponse.redirect(deniedUrl);
+    }
+  }
+
+  return supabaseResponse;
+}
+
+--- FILE: src\lib\supabase\server.ts ---
+import { createServerClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
+import { hasLiveSupabaseEnv } from '@/lib/auth-helpers';
+
+export async function createServerSupabaseClient() {
+  if (!hasLiveSupabaseEnv()) {
+    return null;
+  }
+
+  const cookieStore = await cookies();
+
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        getAll() {
+          return cookieStore.getAll();
+        },
+        setAll(cookiesToSet) {
+          try {
+            cookiesToSet.forEach(({ name, value, options }) =>
+              cookieStore.set(name, value, options)
+            );
+          } catch {
+            // Called from a Server Component where setting cookies is ignored.
+          }
+        },
+      },
+    }
+  );
+}
+
+--- FILE: src\app\map\page.tsx ---
+'use client';
+
+import dynamic from 'next/dynamic';
+import Link from 'next/link';
+import { useMemo, useState } from 'react';
+import { ArrowRight, MapPin } from 'lucide-react';
+import { AppShell } from '@/components/AppShell';
+import { useCivic } from '@/components/CivicProvider';
+import { ComplaintDetailModal } from '@/components/ComplaintDetailModal';
+import {
+  categories,
+  districts,
+  RAICHUR_TALUK_CENTERS,
+  taluksByDistrict,
+} from '@/lib/karnataka-data';
+import type { Complaint, Status } from '@/lib/types';
+import { STATUS_VALUES } from '@/lib/validation';
+import { isStaffRole } from '@/lib/auth-helpers';
+
+const CivicMap = dynamic(() => import('@/components/CivicMap'), {
+  ssr: false,
+  loading: () => (
+    <div className="grid h-[540px] place-items-center rounded-xl bg-slate-100 text-xs text-slate-500">
+      Loading Karnataka & Raichur mapâ€¦
+    </div>
+  ),
+});
+
+export default function KarnatakaMapPage() {
+  const { auth, complaints } = useCivic();
+  const [district, setDistrict] = useState('Raichur');
+  const [taluk, setTaluk] = useState('All');
+  const [categoryFilter, setCategoryFilter] = useState('All');
+  const [statusFilter, setStatusFilter] = useState('All');
+  const [selected, setSelected] = useState<Complaint | null>(null);
+
+  const filtered = useMemo(() => {
+    return complaints.filter((c) => {
+      if (categoryFilter !== 'All' && c.category !== categoryFilter) return false;
+      if (statusFilter !== 'All' && c.status !== statusFilter) return false;
+      if (district !== 'All' && c.district !== district) return false;
+      if (taluk !== 'All' && c.taluk.toLowerCase() !== taluk.toLowerCase()) {
+        return false;
+      }
+      return true;
+    });
+  }, [categoryFilter, complaints, district, statusFilter, taluk]);
+
+  const allFilteredNoDistrict = useMemo(() => {
+    return complaints.filter((c) => {
+      if (categoryFilter !== 'All' && c.category !== categoryFilter) return false;
+      if (statusFilter !== 'All' && c.status !== statusFilter) return false;
+      return true;
+    });
+  }, [categoryFilter, complaints, statusFilter]);
+
+  const districtStats = useMemo(() => {
+    const inDist = allFilteredNoDistrict.filter(
+      (c) => district === 'All' || c.district === district
+    );
+    return {
+      total: inDist.length,
+      open: inDist.filter((c) => !['Resolved', 'Rejected'].includes(c.status)).length,
+      resolved: inDist.filter((c) => c.status === 'Resolved').length,
+    };
+  }, [allFilteredNoDistrict, district]);
+
+  const availableTaluks =
+    district === 'All' ? [] : taluksByDistrict[district] || [];
+
+  const activeSelected = selected
+    ? complaints.find((c) => c.id === selected.id) || selected
+    : null;
+
+  return (
+    <AppShell
+      title="Karnataka & Raichur civic map"
+      subtitle="Explore all 31 districts of Karnataka with detailed Raichur taluk boundaries and category/status filters."
+    >
+      <section className="rounded-xl border border-slate-200/80 bg-white p-4 sm:p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Select district"
+              value={district}
+              onChange={(e) => {
+                setDistrict(e.target.value);
+                setTaluk('All');
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
+            >
+              <option value="All">All 31 Karnataka districts</option>
+              {districts.map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+
+            {availableTaluks.length > 0 && (
+              <select
+                aria-label="Select taluk"
+                value={taluk}
+                onChange={(e) => setTaluk(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
+              >
+                <option value="All">All taluks in {district}</option>
+                {availableTaluks.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <select
+              aria-label="Filter by category"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
+            >
+              <option value="All">All categories</option>
+              {categories.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
+            >
+              <option value="All">All statuses</option>
+              {(STATUS_VALUES as readonly Status[]).map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setDistrict('Raichur');
+              setTaluk('All');
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#087e78]/40 bg-[#eaf5f3] px-3 py-2 text-xs font-bold text-[#087e78] hover:bg-[#dcefeb]"
+          >
+            <MapPin className="h-3.5 w-3.5" /> Focus Raichur
+          </button>
+        </div>
+
+        {/* Raichur Quick Taluk Chips */}
+        {district === 'Raichur' && (
+          <div className="mb-3 flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[11px] font-bold text-slate-500">
+              Raichur Taluks:
+            </span>
+            <button
+              type="button"
+              onClick={() => setTaluk('All')}
+              className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                taluk === 'All'
+                  ? 'bg-[#087e78] text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              All Taluks
+            </button>
+            {Object.keys(RAICHUR_TALUK_CENTERS).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTaluk(t)}
+                className={`rounded-full px-2.5 py-1 text-[11px] font-semibold ${
+                  taluk === t
+                    ? 'bg-[#087e78] text-white'
+                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="mb-3 flex flex-wrap items-center gap-4 border-y border-slate-100 py-2.5 text-[11px] text-slate-500">
+          <span className="flex items-center gap-1.5">
+            <i className="h-2.5 w-2.5 rounded-full bg-red-500" /> Open issues
+          </span>
+          <span className="flex items-center gap-1.5">
+            <i className="h-2.5 w-2.5 rounded-full bg-green-600" /> Resolved
+          </span>
+          <span className="flex items-center gap-1.5">
+            <i className="h-2.5 w-2.5 rounded-full bg-[#087e78]" /> Selected district / Raichur focus
+          </span>
+          <span className="ml-auto text-[10px] text-slate-400">
+            Map tiles Â© OpenStreetMap contributors Â· Public markers use masked coordinates
+          </span>
+        </div>
+
+        <div className="h-[540px] overflow-hidden rounded-xl border border-slate-200 bg-[#e9f0ed]">
+          <CivicMap
+            complaints={
+              district === 'All' ? allFilteredNoDistrict : filtered
+            }
+            district={district}
+            taluk={taluk === 'All' ? undefined : taluk}
+            showExactCoordinates={isStaffRole(auth.role)}
+            onSelect={setSelected}
+            onDistrictSelect={(name) => {
+              setDistrict(name);
+              setTaluk('All');
+            }}
+            onTalukSelect={(tName) => setTaluk(tName)}
+          />
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            <b className="text-[#172b3a]">
+              {district === 'All' ? 'All Karnataka' : `${district} district`}
+              {taluk !== 'All' ? ` Â· ${taluk} taluk` : ''}
+            </b>
+            <span className="text-slate-500">
+              {districtStats.total} matching reports ({districtStats.open} open Â·{' '}
+              {districtStats.resolved} resolved)
+            </span>
+          </div>
+          <Link
+            href="/citizen/complaints"
+            className="inline-flex items-center gap-1 font-bold text-[#087e78] hover:underline"
+          >
+            View complaint table <ArrowRight className="h-3.5 w-3.5" />
+          </Link>
+        </div>
+      </section>
+
+      <ComplaintDetailModal
+        complaint={activeSelected}
+        onClose={() => setSelected(null)}
+      />
+    </AppShell>
+  );
+}
+
+--- FILE: src\components\AdminGuard.tsx ---
+'use client';
+
+import Link from 'next/link';
+import { ShieldAlert } from 'lucide-react';
+import { AppShell } from './AppShell';
+import { useCivic } from './CivicProvider';
+import { isStaffRole } from '@/lib/auth-helpers';
+
+export function AdminGuard({
+  children,
+  title,
+  subtitle,
+  action,
+}: {
+  children: React.ReactNode;
+  title: string;
+  subtitle?: string;
+  action?: React.ReactNode;
+}) {
+  const { auth } = useCivic();
+
+  if (auth.loading) {
+    return (
+      <AppShell title={title} subtitle={subtitle}>
+        <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+          Verifying administrator authorizationâ€¦
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!isStaffRole(auth.role)) {
+    return (
+      <AppShell title="Restricted Portal" subtitle="Role-based access control">
+        <div className="mx-auto max-w-lg rounded-2xl border border-rose-200 bg-white p-8 text-center shadow-xs">
+          <ShieldAlert className="mx-auto h-10 w-10 text-rose-500" />
+          <h2 className="mt-3 font-display text-lg font-extrabold text-[#172b3a]">
+            Administrator or Officer Access Required
+          </h2>
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">
+            Your current account role does not have permission to access the CivicConnect Administration Portal. Sign in with a verified staff account.
+          </p>
+          <div className="mt-5 flex justify-center gap-2.5">
+            <Link
+              href="/"
+              className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700"
+            >
+              Return to overview
+            </Link>
+            <Link
+              href="/auth/login"
+              className="rounded-lg bg-[#087e78] px-4 py-2 text-xs font-bold text-white"
+            >
+              Sign in
+            </Link>
+          </div>
+        </div>
+      </AppShell>
+    );
+  }
+
+  return (
+    <AppShell title={title} subtitle={subtitle} action={action}>
+      {children}
+    </AppShell>
+  );
+}
+
+--- FILE: src\components\AppShell.tsx ---
+'use client';
+
+import React, { useState } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  Building2,
+  ChevronDown,
+  CircleHelp,
+  ClipboardList,
+  Home,
+  Layers,
+  LogIn,
+  LogOut,
+  Map as MapIcon,
+  MapPin,
+  Menu,
+  Plus,
+  ShieldCheck,
+  UserCheck,
+  UserCircle,
+  Users,
+  X,
+} from 'lucide-react';
+import { useCivic } from './CivicProvider';
+import { formatRoleLabel, isStaffRole } from '@/lib/auth-helpers';
+import { districts } from '@/lib/karnataka-data';
+
+interface NavItem {
+  href: string;
+  label: string;
+  icon: React.ComponentType<{ className?: string }>;
+  badge?: number;
+}
+
+export function AppShell({
+  children,
+  title,
+  subtitle,
+  action,
+}: {
+  children: React.ReactNode;
+  title?: string;
+  subtitle?: string;
+  action?: React.ReactNode;
+}) {
+  const pathname = usePathname();
+  const {
+    auth,
+    notifications,
+    selectedDistrict,
+    setSelectedDistrict,
+    switchDemoWorkspace,
+    signOut,
+  } = useCivic();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [demoModalOpen, setDemoModalOpen] = useState(false);
+
+  const unreadCount = notifications.filter((n) => !n.is_read).length;
+  const staff = isStaffRole(auth.role);
+
+  const primaryNav: NavItem[] = [
+    { href: '/', label: 'Overview', icon: Home },
+    { href: '/citizen/report', label: 'Report an issue', icon: Plus },
+    { href: '/citizen/complaints', label: 'Track complaints', icon: ClipboardList },
+    { href: '/map', label: 'Karnataka issue map', icon: MapIcon },
+    {
+      href: '/notifications',
+      label: 'Notifications',
+      icon: Bell,
+      badge: unreadCount > 0 ? unreadCount : undefined,
+    },
+    { href: '/analytics', label: 'Analytics', icon: BarChart3 },
+    { href: '/citizen/profile', label: 'My profile', icon: UserCircle },
+  ];
+
+  const adminNav: NavItem[] = [
+    { href: '/admin', label: 'Admin dashboard', icon: ShieldCheck },
+    { href: '/admin/complaints', label: 'Manage complaints', icon: ClipboardList },
+    { href: '/admin/departments', label: 'Departments', icon: Building2 },
+    { href: '/admin/officers', label: 'Officers', icon: UserCheck },
+    { href: '/admin/citizens', label: 'Citizens', icon: Users },
+    { href: '/admin/logs', label: 'Logs & overdue', icon: Activity },
+  ];
+
+  const activeLabel =
+    [...primaryNav, ...adminNav].find((n) => n.href === pathname)?.label ||
+    (pathname === '/help' ? 'Help center' : 'Workspace');
+
+  const initials = (auth.profile?.full_name || 'CC')
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((s) => s[0]?.toUpperCase())
+    .join('');
+
+  return (
+    <div className="min-h-screen bg-[#f6f8fa] text-[#172b3a]">
+      {/* Mobile backdrop */}
+      {mobileOpen && (
+        <div
+          className="fixed inset-0 z-90 bg-slate-900/40 lg:hidden"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-100 flex w-[260px] flex-col border-r border-slate-200 bg-white px-4 pb-4 pt-6 transition-transform duration-200 lg:translate-x-0 ${
+          mobileOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full'
+        }`}
+      >
+        <div className="flex items-center gap-2.5 px-2 pb-5">
+          <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-[#087e78] text-white shadow-[0_5px_12px_rgba(8,126,120,0.25)]">
+            <Layers className="h-5 w-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <Link href="/" className="font-display text-lg font-extrabold tracking-tight text-[#172b3a]">
+              Civic<span className="text-[#087e78]">Connect</span>
+            </Link>
+            <small className="block text-[9px] font-bold tracking-[1.3px] text-slate-400">
+              PUBLIC GRIEVANCE PORTAL
+            </small>
+          </div>
+          <button
+            type="button"
+            className="rounded-lg p-1 text-slate-500 lg:hidden"
+            onClick={() => setMobileOpen(false)}
+            aria-label="Close navigation"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {/* Workspace indicator */}
+        <div className="mb-5 flex items-center gap-2.5 rounded-xl bg-[#f4f8f7] px-3 py-2.5">
+          <span className="h-2 w-2 shrink-0 rounded-full bg-[#10a58e] shadow-[0_0_0_3px_rgba(16,165,142,0.16)]" />
+          <div className="min-w-0 flex-1">
+            <b className="block truncate text-xs font-bold text-[#172b3a]">
+              {staff ? 'Administrator portal' : 'Citizen portal'}
+            </b>
+            <small className="block truncate text-[11px] text-slate-500">
+              {selectedDistrict} Â· Karnataka
+            </small>
+          </div>
+          {auth.isDemoMode && (
+            <button
+              type="button"
+              onClick={() => setDemoModalOpen(true)}
+              className="rounded-md bg-white px-2 py-1 text-[10px] font-bold text-[#087e78] shadow-xs"
+              title="Switch local preview workspace"
+            >
+              Demo
+            </button>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto pr-0.5">
+          <div className="px-2.5 pb-2 text-[10px] font-extrabold tracking-[1.4px] text-slate-400">
+            CITIZEN & PUBLIC
+          </div>
+          <nav className="space-y-0.5" aria-label="Primary navigation">
+            {primaryNav.map((item) => {
+              const active =
+                item.href === '/'
+                  ? pathname === '/'
+                  : pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileOpen(false)}
+                  className={`relative flex items-center gap-3 rounded-lg px-3 py-2.5 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-[#eaf5f3] font-bold text-[#087e78]'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-[#087e78]'
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 h-5 w-1 rounded-r bg-[#087e78]" />
+                  )}
+                  <item.icon className="h-4 w-4 shrink-0" />
+                  <span className="flex-1 truncate">{item.label}</span>
+                  {item.badge !== undefined && (
+                    <span className="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                      {item.badge}
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </nav>
+
+          {staff && (
+            <>
+              <div className="mt-5 px-2.5 pb-2 text-[10px] font-extrabold tracking-[1.4px] text-slate-400">
+                ADMINISTRATION
+              </div>
+              <nav className="space-y-0.5" aria-label="Administrator navigation">
+                {adminNav.map((item) => {
+                  const active =
+                    item.href === '/admin'
+                      ? pathname === '/admin'
+                      : pathname.startsWith(item.href);
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      onClick={() => setMobileOpen(false)}
+                      className={`relative flex items-center gap-3 rounded-lg px-3 py-2.5 text-xs font-semibold transition ${
+                        active
+                          ? 'bg-[#eaf5f3] font-bold text-[#087e78]'
+                          : 'text-slate-600 hover:bg-slate-50 hover:text-[#087e78]'
+                      }`}
+                    >
+                      {active && (
+                        <span className="absolute left-0 h-5 w-1 rounded-r bg-[#087e78]" />
+                      )}
+                      <item.icon className="h-4 w-4 shrink-0" />
+                      <span className="flex-1 truncate">{item.label}</span>
+                    </Link>
+                  );
+                })}
+              </nav>
+            </>
+          )}
+        </div>
+
+        <div className="mt-3 space-y-3 border-t border-slate-200 pt-3">
+          <Link
+            href="/help"
+            onClick={() => setMobileOpen(false)}
+            className="flex items-center gap-2 rounded-xl border border-slate-200/80 bg-[#f6f9f8] px-3 py-2.5 text-xs font-semibold text-slate-700 hover:border-[#087e78]/40 hover:text-[#087e78]"
+          >
+            <CircleHelp className="h-4 w-4 text-[#087e78]" />
+            <span className="flex-1">Help & guidelines</span>
+          </Link>
+
+          {auth.profile ? (
+            <div className="flex items-center gap-2.5 px-1">
+              <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[#dcefeb] text-xs font-extrabold text-[#087e78]">
+                {initials || 'CC'}
+              </div>
+              <div className="min-w-0 flex-1">
+                <b className="block truncate text-xs font-bold text-[#172b3a]">
+                  {auth.profile.full_name || 'Civic User'}
+                </b>
+                <small className="block truncate text-[10px] text-slate-500">
+                  {formatRoleLabel(auth.role)}
+                </small>
+              </div>
+              {auth.isLiveMode ? (
+                <button
+                  type="button"
+                  onClick={() => void signOut()}
+                  className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:border-rose-200 hover:text-rose-600"
+                  title="Sign out"
+                  aria-label="Sign out"
+                >
+                  <LogOut className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setDemoModalOpen(true)}
+                  className="rounded-lg border border-slate-200 px-2 py-1 text-[10px] font-semibold text-slate-600 hover:border-[#087e78] hover:text-[#087e78]"
+                >
+                  Switch
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="flex gap-2">
+              <Link
+                href="/auth/login"
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#087e78] px-3 py-2 text-xs font-bold text-white hover:bg-[#066a65]"
+              >
+                <LogIn className="h-3.5 w-3.5" /> Sign in
+              </Link>
+              <Link
+                href="/auth/register"
+                className="flex items-center justify-center rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-700 hover:border-[#087e78]"
+              >
+                Register
+              </Link>
+            </div>
+          )}
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="lg:pl-[260px]">
+        <header className="sticky top-0 z-50 flex h-16 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs lg:px-8">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              className="rounded-lg p-1.5 text-slate-600 hover:bg-slate-100 lg:hidden"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Open menu"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="text-xs text-slate-400">
+              Workspace <span className="px-1.5">/</span>{' '}
+              <b className="font-bold text-slate-700">{activeLabel}</b>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <div className="hidden items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-600 sm:flex">
+              <MapPin className="h-3.5 w-3.5 text-[#087e78]" />
+              <select
+                aria-label="Active district filter"
+                value={selectedDistrict}
+                onChange={(e) => setSelectedDistrict(e.target.value)}
+                className="bg-transparent text-xs font-semibold text-slate-700 outline-none"
+              >
+                {districts.map((d) => (
+                  <option key={d} value={d}>
+                    {d} district
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+            </div>
+
+            <Link
+              href="/notifications"
+              className="relative grid h-9 w-9 place-items-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:border-[#087e78]/40 hover:text-[#087e78]"
+              aria-label="Notifications"
+            >
+              <Bell className="h-4 w-4" />
+              {unreadCount > 0 && (
+                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white" />
+              )}
+            </Link>
+
+            {auth.profile ? (
+              <Link
+                href="/citizen/profile"
+                className="grid h-9 w-9 place-items-center rounded-full bg-[#173b4c] text-xs font-extrabold text-white"
+                title={auth.profile.full_name}
+              >
+                {initials || 'CC'}
+              </Link>
+            ) : (
+              <Link
+                href="/auth/login"
+                className="rounded-lg bg-[#087e78] px-3 py-2 text-xs font-bold text-white hover:bg-[#066a65]"
+              >
+                Sign in
+              </Link>
+            )}
+          </div>
+        </header>
+
+        {/* Local preview mode banner (only when Supabase is not configured) */}
+        {auth.isDemoMode && (
+          <div className="border-b border-amber-200 bg-amber-50/90 px-4 py-2 text-xs text-amber-900 lg:px-8">
+            <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-2">
+              <span>
+                <b>Local Preview Mode:</b> Supabase credentials are not configured in{' '}
+                <code>.env.local</code>, so data is stored locally in your browser.
+              </span>
+              <button
+                type="button"
+                onClick={() => setDemoModalOpen(true)}
+                className="font-bold text-[#087e78] underline"
+              >
+                Switch preview role
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="mx-auto max-w-[1400px] px-4 py-6 lg:px-8">
+          {(title || action) && (
+            <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <div className="mb-1.5 flex items-center gap-2 text-[10px] font-extrabold tracking-[1.4px] text-[#0b8b81]">
+                  <span className="h-2 w-2 rounded-full bg-[#10a58e]" />
+                  KARNATAKA CIVIC SERVICES
+                </div>
+                {title && (
+                  <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#172b3a]">
+                    {title}
+                  </h1>
+                )}
+                {subtitle && (
+                  <p className="mt-1 text-xs text-slate-500">{subtitle}</p>
+                )}
+              </div>
+              {action && <div>{action}</div>}
+            </div>
+          )}
+
+          {children}
+
+          <footer className="mt-10 flex flex-col justify-between gap-2 border-t border-slate-200 pt-4 text-[11px] text-slate-400 sm:flex-row">
+            <span>Â© 2026 CivicConnect Â· Academic Public Grievance Platform</span>
+            <span>
+              Primary focus: <b className="text-slate-600">Raichur District</b> Â· All 31 Districts of Karnataka
+            </span>
+          </footer>
+        </main>
+      </div>
+
+      {/* Demo Workspace Modal (Strictly unavailable in live Supabase mode) */}
+      {auth.isDemoMode && demoModalOpen && (
+        <div
+          className="fixed inset-0 z-250 flex items-center justify-center bg-[#142d3c]/50 p-4"
+          onClick={() => setDemoModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <div>
+                <span className="text-[10px] font-extrabold tracking-[1.4px] text-[#087e78]">
+                  LOCAL ACADEMIC PREVIEW
+                </span>
+                <h2 className="mt-1 font-display text-lg font-extrabold text-[#172b3a]">
+                  Switch preview role
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDemoModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              Preview Citizen, Field Officer, Department Admin, or Super Admin views locally. In production with Supabase enabled, this switcher is disabled and real RBAC is enforced.
+            </p>
+            <div className="mt-4 space-y-2.5">
+              {[
+                {
+                  role: 'citizen' as const,
+                  title: 'Citizen Preview',
+                  desc: 'Submit complaints, vote, comment & give feedback',
+                },
+                {
+                  role: 'officer' as const,
+                  title: 'Field Officer Preview',
+                  desc: 'View assigned issues and update field progress',
+                },
+                {
+                  role: 'department_admin' as const,
+                  title: 'Department Admin Preview',
+                  desc: 'Assign officers and verify department resolutions',
+                },
+                {
+                  role: 'super_admin' as const,
+                  title: 'Super Administrator Preview',
+                  desc: 'Full analytics, departments, officers & audit logs',
+                },
+              ].map((item) => (
+                <button
+                  key={item.role}
+                  type="button"
+                  onClick={() => {
+                    switchDemoWorkspace(item.role);
+                    setDemoModalOpen(false);
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-slate-200 p-3 text-left transition hover:border-[#087e78] hover:bg-[#f4faf9]"
+                >
+                  <div>
+                    <b className="block text-xs font-bold text-[#172b3a]">
+                      {item.title}
+                    </b>
+                    <small className="text-[11px] text-slate-500">{item.desc}</small>
+                  </div>
+                  <span className="rounded-md bg-[#eaf5f3] px-2.5 py-1 text-[11px] font-bold text-[#087e78]">
+                    Select
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+--- FILE: src\components\CivicMap.tsx ---
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import {
+  GeoJSON,
+  MapContainer,
+  Marker,
+  Popup,
+  TileLayer,
+  useMap,
+  useMapEvents,
+} from 'react-leaflet';
+import L, { type Layer, type PathOptions } from 'leaflet';
+import type { GeoJsonObject, Feature } from 'geojson';
+import type { Complaint } from '@/lib/types';
+import { KARNATAKA_DISTRICTS, RAICHUR_TALUK_CENTERS } from '@/lib/karnataka-data';
+
+const pin = (color: string, size = 16) =>
+  L.divIcon({
+    className: 'custom-map-pin',
+    html: `<span style="background:${color};width:${size}px;height:${size}px"></span>`,
+    iconSize: [size + 4, size + 4],
+    iconAnchor: [(size + 4) / 2, (size + 4) / 2],
+  });
+
+function MapClick({
+  onPick,
+}: {
+  onPick?: (lat: number, lng: number) => void;
+}) {
+  useMapEvents({
+    click(e) {
+      onPick?.(e.latlng.lat, e.latlng.lng);
+    },
+  });
+  return null;
+}
+
+function Focus({
+  district,
+  taluk,
+}: {
+  district: string;
+  taluk?: string;
+}) {
+  const map = useMap();
+  useEffect(() => {
+    if (district === 'Raichur' && taluk && RAICHUR_TALUK_CENTERS[taluk]) {
+      const t = RAICHUR_TALUK_CENTERS[taluk];
+      map.flyTo([t.lat, t.lng], 11, { duration: 0.6 });
+      return;
+    }
+    const found = KARNATAKA_DISTRICTS.find((d) => d.name === district);
+    if (found) {
+      map.flyTo(
+        [found.center_lat, found.center_lng],
+        district === 'Raichur' ? 9 : 8,
+        { duration: 0.6 }
+      );
+    } else {
+      map.fitBounds([
+        [11.5, 73.8],
+        [18.5, 78.6],
+      ]);
+    }
+  }, [district, taluk, map]);
+  return null;
+}
+
+function extractFeatureDistrictName(feature?: Feature): string | null {
+  const props = (feature?.properties || {}) as Record<string, unknown>;
+  const candidates = [
+    props.district,
+    props.DISTRICT,
+    props.dtname,
+    props.NAME_2,
+    props.name,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const match = KARNATAKA_DISTRICTS.find(
+      (d) =>
+        d.name.toLowerCase() === raw.trim().toLowerCase() ||
+        raw.toLowerCase().includes(d.name.toLowerCase())
+    );
+    if (match) return match.name;
+  }
+  return null;
+}
+
+function extractTalukName(feature?: Feature): string {
+  const props = (feature?.properties || {}) as Record<string, unknown>;
+  const val =
+    props.taluk ||
+    props.TALUK ||
+    props.sdtname ||
+    props.NAME_3 ||
+    props.name ||
+    'Taluk';
+  return String(val);
+}
+
+export default function CivicMap({
+  complaints,
+  district,
+  taluk,
+  compact = false,
+  showExactCoordinates = false,
+  pickedLocation,
+  onSelect,
+  onDistrictSelect,
+  onTalukSelect,
+  onPick,
+}: {
+  complaints: Complaint[];
+  district: string;
+  taluk?: string;
+  compact?: boolean;
+  showExactCoordinates?: boolean;
+  pickedLocation?: { lat: number; lng: number } | null;
+  onSelect?: (c: Complaint) => void;
+  onDistrictSelect?: (districtName: string) => void;
+  onTalukSelect?: (talukName: string) => void;
+  onPick?: (lat: number, lng: number) => void;
+}) {
+  const [districtGeo, setDistrictGeo] = useState<GeoJsonObject | null>(null);
+  const [raichurTalukGeo, setRaichurTalukGeo] = useState<GeoJsonObject | null>(
+    null
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetch('/geo/karnataka-districts.geojson')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d) setDistrictGeo(d as GeoJsonObject);
+      })
+      .catch(() => {
+        // Fallback: district centers and markers remain available
+      });
+
+    fetch('/geo/raichur-taluks.geojson')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d) setRaichurTalukGeo(d as GeoJsonObject);
+      })
+      .catch(() => {
+        // Fallback: taluk centers remain available
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const countsByDistrict = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of complaints) {
+      map.set(c.district, (map.get(c.district) || 0) + 1);
+    }
+    return map;
+  }, [complaints]);
+
+  const districtStyle = (feature?: Feature): PathOptions => {
+    const dName = extractFeatureDistrictName(feature);
+    const isSelected = dName === district;
+    const isRaichur = dName === 'Raichur';
+    return {
+      color: isSelected ? '#087e78' : isRaichur ? '#0d9488' : '#7b93a6',
+      weight: isSelected ? 3 : isRaichur ? 2 : 1,
+      fillColor: isSelected ? '#14b8a6' : isRaichur ? '#2dd4bf' : '#cbd5e1',
+      fillOpacity: isSelected ? 0.22 : isRaichur ? 0.12 : 0.05,
+    };
+  };
+
+  const talukStyle = (feature?: Feature): PathOptions => {
+    const tName = extractTalukName(feature);
+    const isSelected = taluk && tName.toLowerCase() === taluk.toLowerCase();
+    return {
+      color: isSelected ? '#0f172a' : '#0f766e',
+      weight: isSelected ? 2.5 : 1.5,
+      dashArray: isSelected ? undefined : '4 3',
+      fillColor: isSelected ? '#087e78' : '#5eead4',
+      fillOpacity: isSelected ? 0.24 : 0.09,
+    };
+  };
+
+  const onEachDistrict = (feature: Feature, layer: Layer) => {
+    const name = extractFeatureDistrictName(feature);
+    if (!name) return;
+    const count = countsByDistrict.get(name) || 0;
+    layer.bindTooltip(`${name} district Â· ${count} issues`, { sticky: true });
+    if (onDistrictSelect) {
+      layer.on({
+        click: () => onDistrictSelect(name),
+      });
+    }
+  };
+
+  const onEachTaluk = (feature: Feature, layer: Layer) => {
+    const tName = extractTalukName(feature);
+    const count = complaints.filter(
+      (c) =>
+        c.district === 'Raichur' &&
+        c.taluk.toLowerCase() === tName.toLowerCase()
+    ).length;
+    layer.bindTooltip(`${tName} taluk Â· ${count} issues`, { sticky: true });
+    if (onTalukSelect) {
+      layer.on({
+        click: () => onTalukSelect(tName),
+      });
+    }
+  };
+
+  return (
+    <MapContainer
+      center={compact ? [16.2076, 77.3463] : [15.2, 76.2]}
+      zoom={compact ? 10 : 7}
+      scrollWheelZoom={!compact}
+      zoomControl={!compact}
+      className="leaflet-map"
+    >
+      <TileLayer
+        attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+      />
+      <Focus district={compact ? 'Raichur' : district} taluk={taluk} />
+      <MapClick onPick={onPick} />
+
+      {districtGeo && (
+        <GeoJSON
+          key={`dist-${district}-${complaints.length}`}
+          data={districtGeo}
+          style={districtStyle}
+          onEachFeature={onEachDistrict}
+        />
+      )}
+
+      {raichurTalukGeo && (district === 'Raichur' || compact) && (
+        <GeoJSON
+          key={`taluk-${taluk || 'all'}-${complaints.length}`}
+          data={raichurTalukGeo}
+          style={talukStyle}
+          onEachFeature={onEachTaluk}
+        />
+      )}
+
+      {!compact &&
+        KARNATAKA_DISTRICTS.map((d) => {
+          const count = countsByDistrict.get(d.name) || 0;
+          return (
+            <Marker
+              key={d.code}
+              position={[d.center_lat, d.center_lng]}
+              icon={pin(
+                d.name === district
+                  ? '#087e78'
+                  : d.name === 'Raichur'
+                    ? '#0d9488'
+                    : '#64748b',
+                d.name === district ? 16 : 12
+              )}
+              eventHandlers={{
+                click: () => onDistrictSelect?.(d.name),
+              }}
+            >
+              <Popup>
+                <b>{d.name} district</b>
+                <br />
+                {count} matching reports
+              </Popup>
+            </Marker>
+          );
+        })}
+
+      {pickedLocation && (
+        <Marker
+          position={[pickedLocation.lat, pickedLocation.lng]}
+          icon={pin('#2563eb', 18)}
+        >
+          <Popup>
+            <b>Selected Issue Pin</b>
+            <br />
+            {pickedLocation.lat.toFixed(4)}, {pickedLocation.lng.toFixed(4)}
+          </Popup>
+        </Marker>
+      )}
+
+      {complaints.map((c) => {
+        const lat = showExactCoordinates ? c.latitude : c.public_latitude;
+        const lng = showExactCoordinates ? c.longitude : c.public_longitude;
+        return (
+          <Marker
+            key={c.id}
+            position={[lat, lng]}
+            icon={pin(c.status === 'Resolved' ? '#16a34a' : '#ef4444', 15)}
+            eventHandlers={{ click: () => onSelect?.(c) }}
+          >
+            <Popup>
+              <div className="space-y-1 text-xs">
+                <b className="block">{c.complaint_number || c.id}</b>
+                <span>{c.category}</span>
+                <br />
+                <span>
+                  {c.taluk}, {c.district} Â· <b>{c.status}</b>
+                </span>
+                {onSelect && (
+                  <div>
+                    <button
+                      type="button"
+                      className="map-popup-button"
+                      onClick={() => onSelect(c)}
+                    >
+                      View details
+                    </button>
+                  </div>
+                )}
+              </div>
+            </Popup>
+          </Marker>
+        );
+      })}
+    </MapContainer>
+  );
+}
+
+--- FILE: src\components\CivicProvider.tsx ---
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+import type {
+  ActivityLogRecord,
+  Complaint,
+  ComplaintComment,
+  Department,
+  FeedbackRecord,
+  NotificationRecord,
+  Officer,
+  Priority,
+  Profile,
+  Status,
+  UserRole,
+} from '@/lib/types';
+import {
+  defaultDemoProfile,
+  loadActivityLogs,
+  loadComplaints,
+  loadDemoProfile,
+  loadDepartments,
+  loadNotifications,
+  loadOfficers,
+  loadUserVotes,
+  nextComplaintId,
+  saveActivityLogs,
+  saveComplaints,
+  saveDemoProfile,
+  saveDepartments,
+  saveNotifications,
+  saveOfficers,
+  toggleUserVote,
+} from '@/lib/store';
+import {
+  seedActivityLogs,
+  seedComplaints,
+  seedDepartments,
+  seedNotifications,
+  seedOfficers,
+} from '@/lib/data';
+import { departmentsByCategory } from '@/lib/karnataka-data';
+import { maskPublicCoordinates } from '@/lib/geo-privacy';
+import { isLocalPreviewModeEnabled, isStaffRole } from '@/lib/auth-helpers';
+import { createBrowserSupabaseClient } from '@/lib/supabase/client';
+
+export interface AuthState {
+  loading: boolean;
+  isLiveMode: boolean;
+  isDemoMode: boolean;
+  userId: string | null;
+  role: UserRole | null;
+  profile: Profile | null;
+}
+
+interface CivicContextValue {
+  auth: AuthState;
+  complaints: Complaint[];
+  departments: Department[];
+  officers: Officer[];
+  notifications: NotificationRecord[];
+  activityLogs: ActivityLogRecord[];
+  userVotes: string[];
+  selectedDistrict: string;
+  setSelectedDistrict: (district: string) => void;
+  toast: string;
+  showToast: (msg: string) => void;
+  refreshAll: () => Promise<void>;
+  switchDemoWorkspace: (role: 'citizen' | 'super_admin' | 'department_admin' | 'officer') => void;
+  signOut: () => Promise<void>;
+  createComplaint: (input: {
+    title: string;
+    description: string;
+    category: Complaint['category'];
+    priority: Priority;
+    district: string;
+    taluk: string;
+    area: string;
+    latitude: number;
+    longitude: number;
+    imageDataUrl?: string;
+    imageFile?: File | null;
+  }) => Promise<{ ok: boolean; complaint?: Complaint; error?: string }>;
+  updateComplaintAdmin: (
+    id: string,
+    payload: {
+      status?: Status;
+      priority?: Priority;
+      department_id?: string | null;
+      assigned_officer_id?: string | null;
+      note?: string;
+      rejection_reason?: string | null;
+      resolution_note?: string | null;
+      verify_resolution?: boolean;
+      resolutionImageFile?: File | null;
+      resolutionImageDataUrl?: string;
+      due_at?: string | null;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  reopenComplaint: (id: string, reason: string) => Promise<{ ok: boolean; error?: string }>;
+  toggleVote: (id: string) => Promise<void>;
+  addComment: (
+    complaintId: string,
+    message: string,
+    isInternal?: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  submitFeedback: (
+    complaintId: string,
+    rating: number,
+    comment: string,
+    wasSatisfied: boolean
+  ) => Promise<{ ok: boolean; error?: string }>;
+  markNotificationRead: (id?: string) => Promise<void>;
+  updateProfile: (data: {
+    full_name: string;
+    phone?: string | null;
+    district: string;
+    taluk?: string | null;
+    locality?: string | null;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  saveDepartmentItem: (
+    dept: Omit<Department, 'id' | 'created_at'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  saveOfficerItem: (
+    officer: {
+      email: string;
+      department_id: string;
+      employee_code: string;
+      designation: string;
+      district: string;
+      taluk?: string | null;
+      role: 'officer' | 'department_admin';
+      full_name?: string;
+    }
+  ) => Promise<{ ok: boolean; error?: string }>;
+}
+
+const CivicContext = createContext<CivicContextValue | null>(null);
+
+export function CivicProvider({ children }: { children: React.ReactNode }) {
+  const isDemoMode = isLocalPreviewModeEnabled();
+  const isLiveMode = !isDemoMode;
+
+  const [hydrated, setHydrated] = useState(false);
+  const [complaints, setComplaints] = useState<Complaint[]>(seedComplaints);
+  const [departments, setDepartments] = useState<Department[]>(seedDepartments);
+  const [officers, setOfficers] = useState<Officer[]>(seedOfficers);
+  const [notifications, setNotifications] =
+    useState<NotificationRecord[]>(seedNotifications);
+  const [activityLogs, setActivityLogs] =
+    useState<ActivityLogRecord[]>(seedActivityLogs);
+  const [userVotes, setUserVotes] = useState<string[]>([]);
+  const [selectedDistrict, setSelectedDistrict] = useState('Raichur');
+  const [toast, setToast] = useState('');
+
+  const [auth, setAuth] = useState<AuthState>({
+    loading: isLiveMode,
+    isLiveMode,
+    isDemoMode,
+    userId: isDemoMode ? defaultDemoProfile.id : null,
+    role: isDemoMode ? 'citizen' : null,
+    profile: isDemoMode ? defaultDemoProfile : null,
+  });
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? '' : prev));
+    }, 3600);
+  }, []);
+
+  const refreshLive = useCallback(async () => {
+    try {
+      const [meRes, compRes, deptRes] = await Promise.all([
+        fetch('/api/auth/me', { cache: 'no-store' }),
+        fetch('/api/complaints', { cache: 'no-store' }),
+        fetch('/api/departments', { cache: 'no-store' }),
+      ]);
+
+      let currentProfile: Profile | null = null;
+      if (meRes.ok) {
+        const meJson = await meRes.json();
+        currentProfile = meJson.profile ?? null;
+        setAuth({
+          loading: false,
+          isLiveMode: true,
+          isDemoMode: false,
+          userId: currentProfile?.id ?? null,
+          role: currentProfile?.role ?? null,
+          profile: currentProfile,
+        });
+        if (currentProfile?.district) {
+          setSelectedDistrict(currentProfile.district);
+        }
+      } else {
+        setAuth({
+          loading: false,
+          isLiveMode: true,
+          isDemoMode: false,
+          userId: null,
+          role: null,
+          profile: null,
+        });
+      }
+
+      if (compRes.ok) {
+        const compJson = await compRes.json();
+        setComplaints(compJson.complaints ?? []);
+        setUserVotes(compJson.userVotes ?? []);
+      }
+
+      if (deptRes.ok) {
+        const deptJson = await deptRes.json();
+        setDepartments(deptJson.departments ?? []);
+      }
+
+      if (currentProfile) {
+        const notifRes = await fetch('/api/notifications', { cache: 'no-store' });
+        if (notifRes.ok) {
+          const notifJson = await notifRes.json();
+          setNotifications(notifJson.notifications ?? []);
+        }
+
+        if (isStaffRole(currentProfile.role)) {
+          const [offRes, logRes] = await Promise.all([
+            fetch('/api/admin/officers', { cache: 'no-store' }),
+            fetch('/api/admin/logs', { cache: 'no-store' }),
+          ]);
+          if (offRes.ok) {
+            const offJson = await offRes.json();
+            setOfficers(offJson.officers ?? []);
+          }
+          if (logRes.ok) {
+            const logJson = await logRes.json();
+            setActivityLogs(logJson.logs ?? []);
+          }
+        }
+      } else {
+        setNotifications([]);
+        setOfficers([]);
+        setActivityLogs([]);
+      }
+    } catch {
+      setAuth((prev) => ({ ...prev, loading: false }));
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      if (isDemoMode) {
+        const prof = loadDemoProfile();
+        if (!active) return;
+        setComplaints(loadComplaints());
+        setDepartments(loadDepartments());
+        setOfficers(loadOfficers());
+        setNotifications(loadNotifications());
+        setActivityLogs(loadActivityLogs());
+        setUserVotes(loadUserVotes(prof.id));
+        setAuth({
+          loading: false,
+          isLiveMode: false,
+          isDemoMode: true,
+          userId: prof.id,
+          role: prof.role,
+          profile: prof,
+        });
+        setHydrated(true);
+      } else {
+        await refreshLive();
+        if (active) setHydrated(true);
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [isDemoMode, refreshLive]);
+
+  const refreshAll = useCallback(async () => {
+    if (isDemoMode) {
+      const prof = loadDemoProfile();
+      setComplaints(loadComplaints());
+      setDepartments(loadDepartments());
+      setOfficers(loadOfficers());
+      setNotifications(loadNotifications());
+      setActivityLogs(loadActivityLogs());
+      setUserVotes(loadUserVotes(prof.id));
+      return;
+    }
+    await refreshLive();
+  }, [isDemoMode, refreshLive]);
+
+  const switchDemoWorkspace = useCallback(
+    (role: 'citizen' | 'super_admin' | 'department_admin' | 'officer') => {
+      if (!isDemoMode) {
+        showToast('Demo switching is disabled in live Supabase mode.');
+        return;
+      }
+      const profiles: Record<string, Profile> = {
+        citizen: {
+          ...defaultDemoProfile,
+          id: 'demo-citizen-1',
+          full_name: 'Demo Citizen',
+          email: 'citizen@demo.com',
+          role: 'citizen',
+        },
+        officer: {
+          ...defaultDemoProfile,
+          id: 'demo-officer-1',
+          full_name: 'Ramesh Kulkarni',
+          email: 'ramesh.roads@raichur.civic.demo',
+          role: 'officer',
+        },
+        department_admin: {
+          ...defaultDemoProfile,
+          id: 'demo-dept-admin-1',
+          full_name: 'Department Admin (Roads)',
+          email: 'deptadmin@civicconnect.demo',
+          role: 'department_admin',
+        },
+        super_admin: {
+          ...defaultDemoProfile,
+          id: 'demo-admin-1',
+          full_name: 'Civic Super Administrator',
+          email: 'admin@civicconnect.demo',
+          role: 'super_admin',
+        },
+      };
+      const nextProfile = profiles[role];
+      saveDemoProfile(nextProfile);
+      setAuth({
+        loading: false,
+        isLiveMode: false,
+        isDemoMode: true,
+        userId: nextProfile.id,
+        role: nextProfile.role,
+        profile: nextProfile,
+      });
+      setUserVotes(loadUserVotes(nextProfile.id));
+      showToast(`Switched preview workspace to ${nextProfile.full_name}.`);
+    },
+    [isDemoMode, showToast]
+  );
+
+  const signOut = useCallback(async () => {
+    if (isDemoMode) {
+      switchDemoWorkspace('citizen');
+      return;
+    }
+    const client = createBrowserSupabaseClient();
+    await client?.auth.signOut();
+    setAuth({
+      loading: false,
+      isLiveMode: true,
+      isDemoMode: false,
+      userId: null,
+      role: null,
+      profile: null,
+    });
+    await refreshLive();
+    showToast('Signed out successfully.');
+  }, [isDemoMode, refreshLive, showToast, switchDemoWorkspace]);
+
+  const createComplaint: CivicContextValue['createComplaint'] = useCallback(
+    async (input) => {
+      if (isDemoMode) {
+        const id = nextComplaintId();
+        const deptName = departmentsByCategory[input.category];
+        const dept = departments.find((d) => d.name === deptName);
+        const slaHours = dept?.sla_hours ?? 72;
+        const masked = maskPublicCoordinates(input.latitude, input.longitude, id);
+        const nowIso = new Date().toISOString();
+        const newItem: Complaint = {
+          id,
+          complaint_number: id,
+          citizen_id: auth.userId || 'demo-citizen-1',
+          title: input.title.trim(),
+          description: input.description.trim(),
+          category: input.category,
+          status: 'Submitted',
+          priority: input.priority,
+          district: input.district,
+          taluk: input.taluk,
+          area: input.area.trim(),
+          department: deptName,
+          department_id: dept?.id ?? null,
+          citizen: auth.profile?.full_name || 'Demo Citizen',
+          citizenEmail: auth.profile?.email || 'citizen@demo.com',
+          votes: 0,
+          latitude: input.latitude,
+          longitude: input.longitude,
+          public_latitude: masked.publicLatitude,
+          public_longitude: masked.publicLongitude,
+          is_public: true,
+          due_at: new Date(Date.now() + slaHours * 3600000).toISOString(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          reopen_count: 0,
+          ...(input.imageDataUrl ? { image: input.imageDataUrl } : {}),
+          updates: [`Complaint submitted (${nowIso.slice(0, 10)})`],
+        };
+        const updated = [newItem, ...complaints];
+        setComplaints(updated);
+        saveComplaints(updated);
+
+        const nextNotif: NotificationRecord = {
+          id: `notif-${Date.now()}`,
+          user_id: auth.userId || 'demo-citizen-1',
+          complaint_id: id,
+          title: 'Complaint registered',
+          message: `Your grievance ${id} has been submitted to ${deptName}.`,
+          type: 'status',
+          is_read: false,
+          created_at: nowIso,
+        };
+        const nextNotifs = [nextNotif, ...notifications];
+        setNotifications(nextNotifs);
+        saveNotifications(nextNotifs);
+
+        return { ok: true, complaint: newItem };
+      }
+
+      const res = await fetch('/api/complaints', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: input.title,
+          description: input.description,
+          category: input.category,
+          priority: input.priority,
+          district: input.district,
+          taluk: input.taluk,
+          area: input.area,
+          latitude: input.latitude,
+          longitude: input.longitude,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: json.error || 'Failed to submit complaint.' };
+      }
+
+      const created: Complaint = json.complaint;
+      if (input.imageFile && created?.id) {
+        const fd = new FormData();
+        fd.append('file', input.imageFile);
+        fd.append('image_type', 'before');
+        await fetch(`/api/complaints/${created.id}/images`, {
+          method: 'POST',
+          body: fd,
+        });
+      }
+
+      await refreshLive();
+      return { ok: true, complaint: created };
+    },
+    [auth.profile, auth.userId, complaints, departments, isDemoMode, notifications, refreshLive]
+  );
+
+  const updateComplaintAdmin: CivicContextValue['updateComplaintAdmin'] = useCallback(
+    async (id, payload) => {
+      if (isDemoMode) {
+        if (!isStaffRole(auth.role)) {
+          return { ok: false, error: 'Administrator or officer access required.' };
+        }
+        const target = complaints.find((c) => c.id === id);
+        if (!target) return { ok: false, error: 'Complaint not found.' };
+
+        const deptObj = payload.department_id
+          ? departments.find((d) => d.id === payload.department_id)
+          : undefined;
+        const offObj = payload.assigned_officer_id
+          ? officers.find((o) => o.id === payload.assigned_officer_id)
+          : undefined;
+
+        const nextStatus = payload.status ?? target.status;
+        const nowIso = new Date().toISOString();
+        const updates = [...target.updates];
+        if (payload.status && payload.status !== target.status) {
+          updates.push(
+            `Status updated to ${payload.status}${payload.note ? ` â€” ${payload.note}` : ''}`
+          );
+        } else if (payload.note) {
+          updates.push(payload.note);
+        }
+        if (offObj && offObj.id !== target.assigned_officer_id) {
+          updates.push(`Assigned to ${offObj.full_name || offObj.employee_code}`);
+        }
+
+        const nextList = complaints.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                status: nextStatus,
+                priority: payload.priority ?? c.priority,
+                department_id:
+                  payload.department_id !== undefined
+                    ? payload.department_id
+                    : c.department_id,
+                department: deptObj?.name ?? c.department,
+                assigned_officer_id:
+                  payload.assigned_officer_id !== undefined
+                    ? payload.assigned_officer_id
+                    : c.assigned_officer_id,
+                assigned_officer_name:
+                  payload.assigned_officer_id === null
+                    ? null
+                    : offObj?.full_name ?? c.assigned_officer_name,
+                rejection_reason:
+                  payload.rejection_reason !== undefined
+                    ? payload.rejection_reason
+                    : c.rejection_reason,
+                resolution_note:
+                  payload.resolution_note !== undefined
+                    ? payload.resolution_note
+                    : c.resolution_note,
+                resolution_verified_at: payload.verify_resolution
+                  ? nowIso
+                  : c.resolution_verified_at,
+                resolution_verified_by: payload.verify_resolution
+                  ? auth.userId
+                  : c.resolution_verified_by,
+                resolutionImage:
+                  payload.resolutionImageDataUrl ?? c.resolutionImage,
+                due_at: payload.due_at !== undefined ? payload.due_at : c.due_at,
+                updatedAt: nowIso,
+                resolvedAt:
+                  nextStatus === 'Resolved' ? c.resolvedAt || nowIso : c.resolvedAt,
+                updates,
+              }
+            : c
+        );
+        setComplaints(nextList);
+        saveComplaints(nextList);
+
+        const nextNotif: NotificationRecord = {
+          id: `notif-${Date.now()}`,
+          user_id: target.citizen_id || 'demo-citizen-1',
+          complaint_id: id,
+          title: `Complaint ${nextStatus}`,
+          message: `${id} was updated to ${nextStatus}.`,
+          type: 'status',
+          is_read: false,
+          created_at: nowIso,
+        };
+        const nextNotifs = [nextNotif, ...notifications];
+        setNotifications(nextNotifs);
+        saveNotifications(nextNotifs);
+
+        const logEntry: ActivityLogRecord = {
+          id: `log-${Date.now()}`,
+          admin_id: auth.userId || 'demo-admin-1',
+          admin_name: auth.profile?.full_name || 'Civic Administrator',
+          action: payload.verify_resolution
+            ? 'VERIFY_RESOLUTION'
+            : payload.assigned_officer_id
+              ? 'ASSIGN_COMPLAINT'
+              : 'UPDATE_COMPLAINT',
+          entity_type: 'complaint',
+          entity_id: id,
+          details: { status: nextStatus, priority: payload.priority, note: payload.note },
+          created_at: nowIso,
+        };
+        const nextLogs = [logEntry, ...activityLogs];
+        setActivityLogs(nextLogs);
+        saveActivityLogs(nextLogs);
+
+        return { ok: true };
+      }
+
+      const res = await fetch(`/api/complaints/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: payload.status,
+          priority: payload.priority,
+          department_id: payload.department_id,
+          assigned_officer_id: payload.assigned_officer_id,
+          note: payload.note,
+          rejection_reason: payload.rejection_reason,
+          resolution_note: payload.resolution_note,
+          verify_resolution: payload.verify_resolution,
+          due_at: payload.due_at,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: json.error || 'Update failed.' };
+      }
+      if (payload.resolutionImageFile) {
+        const fd = new FormData();
+        fd.append('file', payload.resolutionImageFile);
+        fd.append('image_type', 'after');
+        await fetch(`/api/complaints/${id}/images`, {
+          method: 'POST',
+          body: fd,
+        });
+      }
+      await refreshLive();
+      return { ok: true };
+    },
+    [
+      activityLogs,
+      auth.profile,
+      auth.role,
+      auth.userId,
+      complaints,
+      departments,
+      isDemoMode,
+      notifications,
+      officers,
+      refreshLive,
+    ]
+  );
+
+  const reopenComplaint: CivicContextValue['reopenComplaint'] = useCallback(
+    async (id, reason) => {
+      if (isDemoMode) {
+        const nowIso = new Date().toISOString();
+        const nextList = complaints.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                status: 'Reopened' as Status,
+                reopen_count: (c.reopen_count ?? 0) + 1,
+                reopen_reason: reason,
+                updatedAt: nowIso,
+                updates: [...c.updates, `Reopened by citizen: ${reason}`],
+              }
+            : c
+        );
+        setComplaints(nextList);
+        saveComplaints(nextList);
+        return { ok: true };
+      }
+
+      const res = await fetch(`/api/complaints/${id}/reopen`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason }),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Could not reopen complaint.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [complaints, isDemoMode, refreshLive]
+  );
+
+  const toggleVote = useCallback(
+    async (id: string) => {
+      if (isDemoMode) {
+        const userKey = auth.userId || 'demo-citizen-1';
+        const res = toggleUserVote(userKey, id);
+        setComplaints(res.complaints);
+        setUserVotes(loadUserVotes(userKey));
+        showToast(res.voted ? 'Support vote recorded.' : 'Support vote removed.');
+        return;
+      }
+
+      const res = await fetch(`/api/complaints/${id}/vote`, { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) {
+        showToast(json.error || 'Please sign in to support issues.');
+        return;
+      }
+      await refreshLive();
+      showToast(json.voted ? 'Support vote recorded.' : 'Support vote removed.');
+    },
+    [auth.userId, isDemoMode, refreshLive, showToast]
+  );
+
+  const addComment: CivicContextValue['addComment'] = useCallback(
+    async (complaintId, message, isInternal = false) => {
+      if (isDemoMode) {
+        const nowIso = new Date().toISOString();
+        const cmt: ComplaintComment = {
+          id: `cmt-${Date.now()}`,
+          complaint_id: complaintId,
+          author_id: auth.userId || 'demo-citizen-1',
+          author_name: auth.profile?.full_name || 'Demo Citizen',
+          author_role: auth.role || 'citizen',
+          message,
+          is_internal: isInternal && isStaffRole(auth.role),
+          created_at: nowIso,
+        };
+        const nextList = complaints.map((c) =>
+          c.id === complaintId
+            ? { ...c, comments: [...(c.comments || []), cmt] }
+            : c
+        );
+        setComplaints(nextList);
+        saveComplaints(nextList);
+        return { ok: true };
+      }
+
+      const res = await fetch(`/api/complaints/${complaintId}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message, is_internal: isInternal }),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Failed to add comment.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [auth.profile, auth.role, auth.userId, complaints, isDemoMode, refreshLive]
+  );
+
+  const submitFeedback: CivicContextValue['submitFeedback'] = useCallback(
+    async (complaintId, rating, comment, wasSatisfied) => {
+      if (isDemoMode) {
+        const fb: FeedbackRecord = {
+          id: `fb-${Date.now()}`,
+          complaint_id: complaintId,
+          citizen_id: auth.userId || 'demo-citizen-1',
+          rating,
+          comment,
+          was_resolved_satisfactorily: wasSatisfied,
+          created_at: new Date().toISOString(),
+        };
+        const nextList = complaints.map((c) =>
+          c.id === complaintId ? { ...c, feedback: fb } : c
+        );
+        setComplaints(nextList);
+        saveComplaints(nextList);
+        return { ok: true };
+      }
+
+      const res = await fetch(`/api/complaints/${complaintId}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rating,
+          comment,
+          was_resolved_satisfactorily: wasSatisfied,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Failed to save feedback.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [auth.userId, complaints, isDemoMode, refreshLive]
+  );
+
+  const markNotificationRead = useCallback(
+    async (id?: string) => {
+      if (isDemoMode) {
+        const next = notifications.map((n) =>
+          !id || n.id === id ? { ...n, is_read: true } : n
+        );
+        setNotifications(next);
+        saveNotifications(next);
+        return;
+      }
+      await fetch('/api/notifications', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(id ? { id } : { markAll: true }),
+      });
+      await refreshLive();
+    },
+    [isDemoMode, notifications, refreshLive]
+  );
+
+  const updateProfile: CivicContextValue['updateProfile'] = useCallback(
+    async (data) => {
+      if (isDemoMode) {
+        const updated: Profile = {
+          ...(auth.profile || defaultDemoProfile),
+          full_name: data.full_name,
+          phone: data.phone ?? null,
+          district: data.district,
+          taluk: data.taluk ?? null,
+          locality: data.locality ?? null,
+          updated_at: new Date().toISOString(),
+        };
+        saveDemoProfile(updated);
+        setAuth((prev) => ({ ...prev, profile: updated }));
+        return { ok: true };
+      }
+
+      const res = await fetch('/api/profile', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Profile update failed.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [auth.profile, isDemoMode, refreshLive]
+  );
+
+  const saveDepartmentItem: CivicContextValue['saveDepartmentItem'] = useCallback(
+    async (dept) => {
+      if (isDemoMode) {
+        const next = dept.id
+          ? departments.map((d) => (d.id === dept.id ? { ...d, ...dept } : d))
+          : [
+              ...departments,
+              {
+                ...dept,
+                id: `dept-${Date.now()}`,
+                created_at: new Date().toISOString(),
+              },
+            ];
+        setDepartments(next);
+        saveDepartments(next);
+        return { ok: true };
+      }
+
+      const res = await fetch('/api/admin/departments', {
+        method: dept.id ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(dept),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Department save failed.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [departments, isDemoMode, refreshLive]
+  );
+
+  const saveOfficerItem: CivicContextValue['saveOfficerItem'] = useCallback(
+    async (officer) => {
+      if (isDemoMode) {
+        const dept = departments.find((d) => d.id === officer.department_id);
+        const created: Officer = {
+          id: `off-${Date.now()}`,
+          profile_id: `demo-off-${Date.now()}`,
+          department_id: officer.department_id,
+          department_name: dept?.name,
+          employee_code: officer.employee_code,
+          designation: officer.designation,
+          district: officer.district,
+          taluk: officer.taluk ?? null,
+          full_name: officer.full_name || officer.email.split('@')[0],
+          email: officer.email,
+          is_active: true,
+          created_at: new Date().toISOString(),
+        };
+        const next = [created, ...officers];
+        setOfficers(next);
+        saveOfficers(next);
+        return { ok: true };
+      }
+
+      const res = await fetch('/api/admin/officers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(officer),
+      });
+      const json = await res.json();
+      if (!res.ok) return { ok: false, error: json.error || 'Officer creation failed.' };
+      await refreshLive();
+      return { ok: true };
+    },
+    [departments, isDemoMode, officers, refreshLive]
+  );
+
+  const value = useMemo<CivicContextValue>(
+    () => ({
+      auth: { ...auth, loading: !hydrated || auth.loading },
+      complaints,
+      departments,
+      officers,
+      notifications,
+      activityLogs,
+      userVotes,
+      selectedDistrict,
+      setSelectedDistrict,
+      toast,
+      showToast,
+      refreshAll,
+      switchDemoWorkspace,
+      signOut,
+      createComplaint,
+      updateComplaintAdmin,
+      reopenComplaint,
+      toggleVote,
+      addComment,
+      submitFeedback,
+      markNotificationRead,
+      updateProfile,
+      saveDepartmentItem,
+      saveOfficerItem,
+    }),
+    [
+      activityLogs,
+      auth,
+      complaints,
+      createComplaint,
+      departments,
+      hydrated,
+      markNotificationRead,
+      notifications,
+      officers,
+      refreshAll,
+      reopenComplaint,
+      saveDepartmentItem,
+      saveOfficerItem,
+      selectedDistrict,
+      showToast,
+      signOut,
+      submitFeedback,
+      switchDemoWorkspace,
+      toast,
+      toggleVote,
+      updateComplaintAdmin,
+      updateProfile,
+      userVotes,
+      addComment,
+    ]
+  );
+
+  return (
+    <CivicContext.Provider value={value}>
+      {children}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-6 right-6 z-300 flex items-center gap-2.5 rounded-xl bg-[#173d45] px-4 py-3 text-xs font-medium text-white shadow-xl"
+        >
+          <span className="h-2 w-2 rounded-full bg-emerald-300" />
+          {toast}
+        </div>
+      )}
+    </CivicContext.Provider>
+  );
+}
+
+export function useCivic() {
+  const ctx = useContext(CivicContext);
+  if (!ctx) {
+    throw new Error('useCivic must be used within CivicProvider');
+  }
+  return ctx;
+}
+
+--- FILE: src\components\ComplaintDetailModal.tsx ---
+'use client';
+
+import React, { useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Lock,
+  MessageSquare,
+  RotateCcw,
+  ShieldCheck,
+  Star,
+  ThumbsUp,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { Complaint, Priority, Status } from '@/lib/types';
+import { useCivic } from './CivicProvider';
+import { PriorityBadge, StatusPill } from './ui';
+import { ConfirmDialog } from './ConfirmDialog';
+import { canReopenComplaint, isStaffRole } from '@/lib/auth-helpers';
+import { isComplaintOverdue } from '@/lib/analytics';
+import { PRIORITY_VALUES, STATUS_VALUES } from '@/lib/validation';
+
+export function ComplaintDetailModal({
+  complaint,
+  onClose,
+}: {
+  complaint: Complaint | null;
+  onClose: () => void;
+}) {
+  const {
+    auth,
+    departments,
+    officers,
+    userVotes,
+    toggleVote,
+    addComment,
+    submitFeedback,
+    reopenComplaint,
+    updateComplaintAdmin,
+    showToast,
+  } = useCivic();
+
+  const [commentText, setCommentText] = useState('');
+  const [isInternal, setIsInternal] = useState(false);
+  const [commentBusy, setCommentBusy] = useState(false);
+
+  const [rating, setRating] = useState(5);
+  const [fbComment, setFbComment] = useState('');
+  const [fbSatisfied, setFbSatisfied] = useState(true);
+  const [fbBusy, setFbBusy] = useState(false);
+
+  const [reopenReason, setReopenReason] = useState('');
+  const [reopenConfirmOpen, setReopenConfirmOpen] = useState(false);
+  const [reopenBusy, setReopenBusy] = useState(false);
+
+  const [adminStatus, setAdminStatus] = useState<Status>(
+    complaint?.status || 'Submitted'
+  );
+  const [adminPriority, setAdminPriority] = useState<Priority>(
+    complaint?.priority || 'Medium'
+  );
+  const [adminDeptId, setAdminDeptId] = useState<string>(
+    complaint?.department_id || ''
+  );
+  const [adminOfficerId, setAdminOfficerId] = useState<string>(
+    complaint?.assigned_officer_id || ''
+  );
+  const [adminNote, setAdminNote] = useState('');
+  const [rejectionReason, setRejectionReason] = useState(
+    complaint?.rejection_reason || ''
+  );
+  const [resolutionNote, setResolutionNote] = useState(
+    complaint?.resolution_note || ''
+  );
+  const [verifyResolution, setVerifyResolution] = useState(
+    Boolean(complaint?.resolution_verified_at)
+  );
+  const [resFile, setResFile] = useState<File | null>(null);
+  const [resPreview, setResPreview] = useState<string>('');
+  const [adminBusy, setAdminBusy] = useState(false);
+
+  if (!complaint) return null;
+
+  const staff = isStaffRole(auth.role);
+  const isOwner = Boolean(
+    auth.userId &&
+      (complaint.citizen_id === auth.userId ||
+        (auth.profile?.email && complaint.citizenEmail === auth.profile.email))
+  );
+  const hasVoted = userVotes.includes(complaint.id);
+  const overdue = isComplaintOverdue(complaint);
+  const reopenEligibility = canReopenComplaint({
+    status: complaint.status,
+    resolvedAt: complaint.resolvedAt,
+    reopenCount: complaint.reopen_count,
+    isOwner,
+  });
+
+  const visibleComments = (complaint.comments || []).filter(
+    (c) => !c.is_internal || staff
+  );
+
+  const handleComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commentText.trim()) return;
+    setCommentBusy(true);
+    const res = await addComment(complaint.id, commentText.trim(), isInternal);
+    setCommentBusy(false);
+    if (res.ok) {
+      setCommentText('');
+      setIsInternal(false);
+      showToast('Comment posted.');
+    } else {
+      showToast(res.error || 'Could not post comment.');
+    }
+  };
+
+  const handleFeedback = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFbBusy(true);
+    const res = await submitFeedback(
+      complaint.id,
+      rating,
+      fbComment.trim(),
+      fbSatisfied
+    );
+    setFbBusy(false);
+    if (res.ok) {
+      showToast('Thank you for your resolution feedback.');
+    } else {
+      showToast(res.error || 'Could not submit feedback.');
+    }
+  };
+
+  const handleReopen = async () => {
+    if (reopenReason.trim().length < 10) {
+      showToast('Please provide at least 10 characters explaining why to reopen.');
+      return;
+    }
+    setReopenBusy(true);
+    const res = await reopenComplaint(complaint.id, reopenReason.trim());
+    setReopenBusy(false);
+    setReopenConfirmOpen(false);
+    if (res.ok) {
+      setReopenReason('');
+      showToast(`${complaint.complaint_number} reopened for review.`);
+    } else {
+      showToast(res.error || 'Could not reopen complaint.');
+    }
+  };
+
+  const handleAdminSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminBusy(true);
+    const res = await updateComplaintAdmin(complaint.id, {
+      status: adminStatus,
+      priority: adminPriority,
+      department_id: adminDeptId || null,
+      assigned_officer_id: adminOfficerId || null,
+      note: adminNote.trim() || undefined,
+      rejection_reason:
+        adminStatus === 'Rejected' ? rejectionReason.trim() : null,
+      resolution_note: resolutionNote.trim() || null,
+      verify_resolution: verifyResolution,
+      resolutionImageFile: resFile,
+      resolutionImageDataUrl: resPreview || undefined,
+    });
+    setAdminBusy(false);
+    if (res.ok) {
+      setAdminNote('');
+      showToast(`${complaint.complaint_number} updated successfully.`);
+      onClose();
+    } else {
+      showToast(res.error || 'Update failed.');
+    }
+  };
+
+  const beforeImage =
+    complaint.image ||
+    complaint.images?.find((i) => i.image_type === 'before')?.signed_url;
+  const afterImage =
+    complaint.resolutionImage ||
+    complaint.images?.find((i) => i.image_type === 'after')?.signed_url;
+
+  return (
+    <div
+      className="fixed inset-0 z-200 flex items-center justify-center bg-[#142d3c]/50 p-3 sm:p-5"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="complaint-detail-title"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[92vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl sm:p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-extrabold tracking-wider text-[#087e78]">
+                {complaint.complaint_number || complaint.id}
+              </span>
+              <StatusPill status={complaint.status} />
+              <PriorityBadge priority={complaint.priority} />
+              {overdue && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-rose-100 px-2.5 py-0.5 text-[10px] font-bold text-rose-700">
+                  <Clock className="h-3 w-3" /> Overdue SLA
+                </span>
+              )}
+            </div>
+            <h2
+              id="complaint-detail-title"
+              className="mt-2 font-display text-lg font-extrabold text-[#172b3a] sm:text-xl"
+            >
+              {complaint.title}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:text-slate-700"
+            aria-label="Close details"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="mt-3 text-xs leading-relaxed text-slate-600">
+          {complaint.description}
+        </p>
+
+        {/* Evidence Photos */}
+        {(beforeImage || afterImage) && (
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            {beforeImage && (
+              <div className="overflow-hidden rounded-xl border border-slate-200">
+                <div className="bg-slate-50 px-3 py-1.5 text-[10px] font-bold text-slate-500">
+                  Reported Issue Photo
+                </div>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={beforeImage}
+                  alt="Reported civic issue evidence"
+                  className="h-44 w-full object-cover"
+                />
+              </div>
+            )}
+            {afterImage && (
+              <div className="overflow-hidden rounded-xl border border-emerald-200">
+                <div className="bg-emerald-50 px-3 py-1.5 text-[10px] font-bold text-emerald-700">
+                  Resolution Verification Photo
+                </div>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={afterImage}
+                  alt="Resolved civic issue verification"
+                  className="h-44 w-full object-cover"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Metadata Grid */}
+        <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3.5 sm:grid-cols-3">
+          <div>
+            <small className="block text-[10px] text-slate-400">Category</small>
+            <b className="text-xs font-semibold text-slate-700">{complaint.category}</b>
+          </div>
+          <div>
+            <small className="block text-[10px] text-slate-400">Location</small>
+            <b className="text-xs font-semibold text-slate-700">
+              {complaint.area}, {complaint.taluk}, {complaint.district}
+            </b>
+          </div>
+          <div>
+            <small className="block text-[10px] text-slate-400">Department</small>
+            <b className="text-xs font-semibold text-slate-700">
+              {complaint.department}
+            </b>
+          </div>
+          <div>
+            <small className="block text-[10px] text-slate-400">Assigned Officer</small>
+            <b className="text-xs font-semibold text-slate-700">
+              {complaint.assigned_officer_name || 'Pending assignment'}
+            </b>
+          </div>
+          <div>
+            <small className="block text-[10px] text-slate-400">Submitted</small>
+            <b className="text-xs font-semibold text-slate-700">
+              {new Date(complaint.createdAt).toLocaleDateString('en-IN')}
+            </b>
+          </div>
+          <div>
+            <small className="block text-[10px] text-slate-400">
+              {staff || isOwner ? 'Coordinates (Authorized)' : 'Public Map Area'}
+            </small>
+            <b className="text-xs font-semibold text-slate-700">
+              {staff || isOwner
+                ? `${complaint.latitude.toFixed(4)}, ${complaint.longitude.toFixed(4)}`
+                : `${complaint.public_latitude.toFixed(2)}, ${complaint.public_longitude.toFixed(2)} (approx.)`}
+            </b>
+          </div>
+        </div>
+
+        {complaint.rejection_reason && (
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <b className="block">Rejection reason</b>
+              <span>{complaint.rejection_reason}</span>
+            </div>
+          </div>
+        )}
+
+        {complaint.resolution_note && (
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>
+              <b className="block">
+                Resolution notes{' '}
+                {complaint.resolution_verified_at && 'Â· Verified'}
+              </b>
+              <span>{complaint.resolution_note}</span>
+            </div>
+          </div>
+        )}
+
+        {/* Community Voting */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-y border-slate-100 py-3">
+          <div className="text-xs text-slate-500">
+            Community support helps prioritize civic repairs.
+          </div>
+          <button
+            type="button"
+            onClick={() => void toggleVote(complaint.id)}
+            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-bold transition ${
+              hasVoted
+                ? 'border-[#087e78] bg-[#eaf5f3] text-[#087e78]'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-[#087e78]'
+            }`}
+          >
+            <ThumbsUp className="h-3.5 w-3.5" />
+            {hasVoted ? 'Supported' : 'Support this issue'} Â· {complaint.votes}
+          </button>
+        </div>
+
+        {/* Status Timeline */}
+        <div className="mt-4">
+          <h3 className="font-display text-xs font-extrabold uppercase tracking-wider text-slate-500">
+            Complaint Timeline
+          </h3>
+          <div className="mt-2.5 space-y-2 border-l-2 border-emerald-100 pl-3.5">
+            {complaint.updates.map((u, idx) => (
+              <div key={idx} className="relative text-xs text-slate-600">
+                <span className="absolute -left-[19px] top-1.5 h-2 w-2 rounded-full bg-[#087e78] ring-4 ring-white" />
+                {u}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Eligible Complaint Reopening */}
+        {reopenEligibility.eligible && (
+          <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50/70 p-4">
+            <div className="flex items-center gap-2 text-xs font-bold text-amber-900">
+              <RotateCcw className="h-4 w-4" />
+              Issue not actually fixed? Reopen this complaint
+            </div>
+            <p className="mt-1 text-[11px] text-amber-800">
+              Eligible within 14 days of resolution (up to 2 times).
+            </p>
+            <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+              <input
+                type="text"
+                value={reopenReason}
+                onChange={(e) => setReopenReason(e.target.value)}
+                placeholder="Explain why the issue persistsâ€¦"
+                className="flex-1 rounded-lg border border-amber-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#087e78]"
+              />
+              <button
+                type="button"
+                onClick={() => setReopenConfirmOpen(true)}
+                className="rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-amber-700"
+              >
+                Reopen complaint
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Resolution Feedback */}
+        {complaint.status === 'Resolved' && (isOwner || complaint.feedback) && (
+          <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+            <h3 className="font-display text-xs font-extrabold uppercase tracking-wider text-slate-600">
+              Resolution Feedback
+            </h3>
+            {complaint.feedback ? (
+              <div className="mt-2 text-xs text-slate-700">
+                <div className="flex items-center gap-1 text-amber-500">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <Star
+                      key={i}
+                      className={`h-4 w-4 ${
+                        i < complaint.feedback!.rating ? 'fill-amber-400' : 'text-slate-300'
+                      }`}
+                    />
+                  ))}
+                  <span className="ml-2 font-bold text-slate-700">
+                    {complaint.feedback.rating}/5
+                  </span>
+                </div>
+                {complaint.feedback.comment && (
+                  <p className="mt-1.5 text-slate-600">{complaint.feedback.comment}</p>
+                )}
+              </div>
+            ) : (
+              <form onSubmit={handleFeedback} className="mt-3 space-y-3">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-600">Rating:</span>
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setRating(n)}
+                      className="p-0.5"
+                      aria-label={`Rate ${n} stars`}
+                    >
+                      <Star
+                        className={`h-5 w-5 ${
+                          n <= rating
+                            ? 'fill-amber-400 text-amber-400'
+                            : 'text-slate-300'
+                        }`}
+                      />
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-xs text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={fbSatisfied}
+                    onChange={(e) => setFbSatisfied(e.target.checked)}
+                  />
+                  The civic issue was resolved satisfactorily
+                </label>
+                <textarea
+                  rows={2}
+                  value={fbComment}
+                  onChange={(e) => setFbComment(e.target.value)}
+                  placeholder="Share optional feedback on response qualityâ€¦"
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-[#087e78]"
+                />
+                <button
+                  type="submit"
+                  disabled={fbBusy}
+                  className="rounded-lg bg-[#087e78] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#066a65] disabled:opacity-50"
+                >
+                  {fbBusy ? 'Submittingâ€¦' : 'Submit feedback'}
+                </button>
+              </form>
+            )}
+          </div>
+        )}
+
+        {/* Comments */}
+        <div className="mt-5">
+          <h3 className="flex items-center gap-1.5 font-display text-xs font-extrabold uppercase tracking-wider text-slate-500">
+            <MessageSquare className="h-3.5 w-3.5" /> Comments ({visibleComments.length})
+          </h3>
+          <div className="mt-2.5 space-y-2">
+            {visibleComments.length === 0 ? (
+              <p className="text-xs text-slate-400">No comments yet.</p>
+            ) : (
+              visibleComments.map((c) => (
+                <div
+                  key={c.id}
+                  className={`rounded-xl border p-3 text-xs ${
+                    c.is_internal
+                      ? 'border-amber-200 bg-amber-50/70'
+                      : 'border-slate-200 bg-white'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <b className="text-slate-700">
+                      {c.author_name || 'Civic User'}
+                      {c.is_internal && (
+                        <span className="ml-2 inline-flex items-center gap-1 rounded bg-amber-200/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                          <Lock className="h-2.5 w-2.5" /> Internal note
+                        </span>
+                      )}
+                    </b>
+                    <small className="text-[10px] text-slate-400">
+                      {new Date(c.created_at).toLocaleString('en-IN')}
+                    </small>
+                  </div>
+                  <p className="mt-1 text-slate-600">{c.message}</p>
+                </div>
+              ))
+            )}
+          </div>
+
+          {(auth.profile || auth.isDemoMode) && (
+            <form onSubmit={handleComment} className="mt-3 space-y-2">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={commentText}
+                  onChange={(e) => setCommentText(e.target.value)}
+                  placeholder="Write a public update or questionâ€¦"
+                  className="flex-1 rounded-lg border border-slate-200 px-3 py-2 text-xs outline-none focus:border-[#087e78]"
+                />
+                <button
+                  type="submit"
+                  disabled={commentBusy || !commentText.trim()}
+                  className="rounded-lg bg-[#173b4c] px-4 py-2 text-xs font-bold text-white hover:bg-[#102935] disabled:opacity-50"
+                >
+                  {commentBusy ? 'Postingâ€¦' : 'Post'}
+                </button>
+              </div>
+              {staff && (
+                <label className="flex items-center gap-2 text-[11px] text-slate-500">
+                  <input
+                    type="checkbox"
+                    checked={isInternal}
+                    onChange={(e) => setIsInternal(e.target.checked)}
+                  />
+                  Mark as internal staff note (hidden from citizens)
+                </label>
+              )}
+            </form>
+          )}
+        </div>
+
+        {/* Staff / Admin Action Panel */}
+        {staff && (
+          <form
+            onSubmit={handleAdminSave}
+            className="mt-6 space-y-3 rounded-xl border border-[#087e78]/25 bg-[#f4faf9] p-4"
+          >
+            <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-[#087e78]">
+              <ShieldCheck className="h-4 w-4" />
+              Administrator & Officer Actions
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block text-xs font-semibold text-slate-600">
+                Status
+                <select
+                  value={adminStatus}
+                  onChange={(e) => setAdminStatus(e.target.value as Status)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+                >
+                  {STATUS_VALUES.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block text-xs font-semibold text-slate-600">
+                Priority
+                <select
+                  value={adminPriority}
+                  onChange={(e) => setAdminPriority(e.target.value as Priority)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+                >
+                  {PRIORITY_VALUES.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block text-xs font-semibold text-slate-600">
+                Department
+                <select
+                  value={adminDeptId}
+                  onChange={(e) => setAdminDeptId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+                >
+                  <option value="">Unchanged ({complaint.department})</option>
+                  {departments.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block text-xs font-semibold text-slate-600">
+                Assign Officer
+                <select
+                  value={adminOfficerId}
+                  onChange={(e) => setAdminOfficerId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700"
+                >
+                  <option value="">Unassigned</option>
+                  {officers.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.full_name || o.employee_code} ({o.department_name || 'Dept'})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            {adminStatus === 'Rejected' && (
+              <label className="block text-xs font-semibold text-slate-600">
+                Rejection Reason *
+                <input
+                  type="text"
+                  required
+                  value={rejectionReason}
+                  onChange={(e) => setRejectionReason(e.target.value)}
+                  placeholder="Provide official reason for rejectionâ€¦"
+                  className="mt-1 w-full rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs"
+                />
+              </label>
+            )}
+
+            {adminStatus === 'Resolved' && (
+              <div className="space-y-2 rounded-lg border border-emerald-200 bg-white p-3">
+                <label className="block text-xs font-semibold text-slate-600">
+                  Resolution Summary
+                  <textarea
+                    rows={2}
+                    value={resolutionNote}
+                    onChange={(e) => setResolutionNote(e.target.value)}
+                    placeholder="Describe repair work completedâ€¦"
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
+                  />
+                </label>
+                <label className="flex items-center gap-2 text-xs font-semibold text-emerald-800">
+                  <input
+                    type="checkbox"
+                    checked={verifyResolution}
+                    onChange={(e) => setVerifyResolution(e.target.checked)}
+                  />
+                  Mark resolution as inspected & verified
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-slate-300 px-3 py-2 text-xs font-semibold text-slate-600 hover:border-[#087e78]">
+                  <Upload className="h-3.5 w-3.5 text-[#087e78]" />
+                  <span>{resFile ? resFile.name : 'Attach after-repair photo (optional)'}</span>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      setResFile(f);
+                      const reader = new FileReader();
+                      reader.onload = () => setResPreview(String(reader.result));
+                      reader.readAsDataURL(f);
+                    }}
+                  />
+                </label>
+              </div>
+            )}
+
+            <label className="block text-xs font-semibold text-slate-600">
+              Timeline / Status Note
+              <input
+                type="text"
+                value={adminNote}
+                onChange={(e) => setAdminNote(e.target.value)}
+                placeholder="Optional note added to complaint historyâ€¦"
+                className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+              />
+            </label>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={adminBusy}
+                className="rounded-lg bg-[#087e78] px-4 py-2 text-xs font-bold text-white hover:bg-[#066a65] disabled:opacity-50"
+              >
+                {adminBusy ? 'Savingâ€¦' : 'Save administrative update'}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={reopenConfirmOpen}
+        title="Confirm Complaint Reopening"
+        message={`Are you sure you want to reopen ${complaint.complaint_number}? It will return to active review and notify the assigned department.`}
+        confirmLabel="Yes, reopen issue"
+        loading={reopenBusy}
+        onConfirm={() => void handleReopen()}
+        onCancel={() => setReopenConfirmOpen(false)}
+      />
+    </div>
+  );
+}
+
+--- FILE: src\components\ConfirmDialog.tsx ---
+'use client';
+
+import React from 'react';
+import { AlertTriangle, X } from 'lucide-react';
+
+export function ConfirmDialog({
+  open,
+  title,
+  message,
+  confirmLabel = 'Confirm',
+  tone = 'primary',
+  loading = false,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  tone?: 'primary' | 'danger';
+  loading?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-300 flex items-center justify-center bg-[#142d3c]/50 p-4 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-dialog-title"
+      onClick={onCancel}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div
+              className={`grid h-9 w-9 place-items-center rounded-xl ${
+                tone === 'danger'
+                  ? 'bg-rose-50 text-rose-600'
+                  : 'bg-[#e8f5f2] text-[#087e78]'
+              }`}
+            >
+              <AlertTriangle className="h-5 w-5" />
+            </div>
+            <h3
+              id="confirm-dialog-title"
+              className="font-display text-base font-bold text-[#172b3a]"
+            >
+              {title}
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            aria-label="Close confirmation dialog"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <p className="mt-3 text-xs leading-relaxed text-slate-600">{message}</p>
+
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={loading}
+            className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-600 hover:border-slate-300 disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={loading}
+            className={`rounded-lg px-4 py-2 text-xs font-bold text-white disabled:opacity-50 ${
+              tone === 'danger'
+                ? 'bg-rose-600 hover:bg-rose-700'
+                : 'bg-[#087e78] hover:bg-[#066a65]'
+            }`}
+          >
+            {loading ? 'Processingâ€¦' : confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+--- FILE: src\components\ui.tsx ---
+'use client';
+
+import React from 'react';
+import { ArrowDownRight, ClipboardList } from 'lucide-react';
+import type { Priority, Status } from '@/lib/types';
+
+const STATUS_STYLES: Record<Status, string> = {
+  Submitted: 'bg-[#edf3fa] text-[#45729e]',
+  'Under Review': 'bg-[#fff5df] text-[#a87518]',
+  Assigned: 'bg-[#edf1ff] text-[#4f64b5]',
+  'In Progress': 'bg-[#f0edff] text-[#6d56b0]',
+  Resolved: 'bg-[#e8f6ee] text-[#287850]',
+  Rejected: 'bg-[#fff0f0] text-[#b35353]',
+  Reopened: 'bg-[#fff1e6] text-[#c25e1a]',
+};
+
+const PRIORITY_STYLES: Record<Priority, string> = {
+  Low: 'bg-slate-100 text-slate-600',
+  Medium: 'bg-amber-50 text-amber-700',
+  High: 'bg-orange-50 text-orange-700',
+  Critical: 'bg-rose-50 text-rose-700',
+};
+
+export function StatusPill({ status }: { status: Status }) {
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-bold ${STATUS_STYLES[status] || STATUS_STYLES.Submitted}`}
+    >
+      <span className="h-1.5 w-1.5 rounded-full bg-current" />
+      {status}
+    </span>
+  );
+}
+
+export function PriorityBadge({ priority }: { priority: Priority }) {
+  return (
+    <span
+      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold ${PRIORITY_STYLES[priority] || PRIORITY_STYLES.Medium}`}
+    >
+      {priority}
+    </span>
+  );
+}
+
+export function StatCard({
+  title,
+  value,
+  detail,
+  icon,
+  tone = 'blue',
+}: {
+  title: string;
+  value: string | number;
+  detail: string;
+  icon: React.ReactNode;
+  tone?: 'blue' | 'amber' | 'violet' | 'green' | 'rose';
+}) {
+  const toneStyles: Record<string, string> = {
+    blue: 'bg-[#e9f2fb] text-[#4288bd]',
+    amber: 'bg-[#fff4df] text-[#d89a35]',
+    violet: 'bg-[#f0edfb] text-[#8b75c8]',
+    green: 'bg-[#e6f5ef] text-[#36a17b]',
+    rose: 'bg-rose-50 text-rose-600',
+  };
+
+  return (
+    <div className="relative flex min-h-[126px] flex-col justify-between rounded-xl border border-slate-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+      <div className="flex items-start justify-between">
+        <div
+          className={`grid h-8 w-8 place-items-center rounded-lg ${toneStyles[tone] || toneStyles.blue}`}
+        >
+          {icon}
+        </div>
+        <ArrowDownRight className="h-4 w-4 text-slate-300" />
+      </div>
+      <div className="mt-2">
+        <span className="block text-xs font-medium text-slate-500">{title}</span>
+        <strong className="mt-0.5 block font-display text-2xl font-extrabold tracking-tight text-[#172b3a]">
+          {value}
+        </strong>
+        <small className="mt-0.5 block text-[11px] text-slate-400">{detail}</small>
+      </div>
+    </div>
+  );
+}
+
+export function EmptyState({
+  title,
+  text,
+  action,
+}: {
+  title: string;
+  text: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center">
+      <ClipboardList className="h-7 w-7 text-slate-400" />
+      <b className="text-sm font-semibold text-slate-700">{title}</b>
+      <span className="max-w-md text-xs text-slate-500">{text}</span>
+      {action && <div className="mt-2">{action}</div>}
+    </div>
+  );
+}
+

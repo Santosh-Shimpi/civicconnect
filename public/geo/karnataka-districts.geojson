@@ -1,0 +1,255 @@
+
+{
+  "type": "FeatureCollection",
+  "name": "karnataka_districts_schematic",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "district": "Bagalkot", "code": "KA-BGK", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.35, 16.00], [76.05, 16.00], [76.12, 16.22], [75.95, 16.45], [75.42, 16.45], [75.28, 16.20], [75.35, 16.00]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Ballari", "code": "KA-BLR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.62, 14.92], [77.18, 14.92], [77.24, 15.16], [77.08, 15.42], [76.68, 15.42], [76.58, 15.14], [76.62, 14.92]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Belagavi", "code": "KA-BGM", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.12, 15.48], [74.92, 15.48], [75.15, 15.86], [75.05, 16.38], [74.38, 16.38], [74.08, 15.92], [74.12, 15.48]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Bengaluru Rural", "code": "KA-BRU", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.25, 13.10], [77.82, 13.10], [77.88, 13.30], [77.74, 13.50], [77.32, 13.50], [77.20, 13.28], [77.25, 13.10]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Bengaluru Urban", "code": "KA-BLR-U", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.42, 12.78], [77.78, 12.78], [77.82, 12.98], [77.72, 13.12], [77.45, 13.12], [77.38, 12.95], [77.42, 12.78]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Bidar", "code": "KA-BDR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.08, 17.64], [77.75, 17.64], [77.86, 17.92], [77.68, 18.28], [77.18, 18.28], [77.02, 17.95], [77.08, 17.64]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Chamarajanagar", "code": "KA-CMR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.54, 11.62], [77.36, 11.62], [77.48, 11.94], [77.26, 12.22], [76.64, 12.22], [76.48, 11.90], [76.54, 11.62]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Chikkaballapura", "code": "KA-CKB", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.45, 13.28], [78.02, 13.28], [78.08, 13.52], [77.90, 13.84], [77.52, 13.84], [77.40, 13.54], [77.45, 13.28]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Chikkamagaluru", "code": "KA-CKM", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.34, 13.06], [76.12, 13.06], [76.20, 13.34], [76.02, 13.68], [75.42, 13.68], [75.26, 13.34], [75.34, 13.06]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Chitradurga", "code": "KA-CTA", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.06, 13.88], [76.76, 13.88], [76.84, 14.24], [76.66, 14.62], [76.14, 14.62], [76.00, 14.24], [76.06, 13.88]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Dakshina Kannada", "code": "KA-DKD", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.76, 12.56], [75.34, 12.56], [75.42, 12.88], [75.28, 13.16], [74.82, 13.16], [74.74, 12.86], [74.76, 12.56]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Davanagere", "code": "KA-DVG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.56, 14.12], [76.18, 14.12], [76.26, 14.48], [76.10, 14.76], [75.64, 14.76], [75.50, 14.46], [75.56, 14.12]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Dharwad", "code": "KA-DWR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.74, 15.18], [75.32, 15.18], [75.38, 15.46], [75.26, 15.72], [74.80, 15.72], [74.68, 15.45], [74.74, 15.18]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Gadag", "code": "KA-GDG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.36, 15.12], [75.92, 15.12], [75.98, 15.44], [75.86, 15.78], [75.42, 15.78], [75.32, 15.44], [75.36, 15.12]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Hassan", "code": "KA-HSN", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.72, 12.68], [76.44, 12.68], [76.52, 13.02], [76.38, 13.34], [75.80, 13.34], [75.66, 13.00], [75.72, 12.68]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Haveri", "code": "KA-HVR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.08, 14.48], [75.70, 14.48], [75.76, 14.80], [75.62, 15.10], [75.14, 15.10], [75.02, 14.78], [75.08, 14.48]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Kalaburagi", "code": "KA-KLB", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.38, 16.96], [77.32, 16.96], [77.46, 17.34], [77.28, 17.72], [76.48, 17.72], [76.30, 17.32], [76.38, 16.96]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Kodagu", "code": "KA-KDG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.44, 12.08], [76.02, 12.08], [76.08, 12.42], [75.94, 12.74], [75.50, 12.74], [75.38, 12.42], [75.44, 12.08]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Kolar", "code": "KA-KLR", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.84, 12.88], [78.42, 12.88], [78.48, 13.16], [78.32, 13.48], [77.90, 13.48], [77.78, 13.16], [77.84, 12.88]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Koppal", "code": "KA-KPL", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.88, 15.16], [76.42, 15.16], [76.48, 15.46], [76.34, 15.84], [75.94, 15.84], [75.82, 15.48], [75.88, 15.16]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Mandya", "code": "KA-MDY", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.54, 12.28], [77.18, 12.28], [77.24, 12.54], [77.08, 12.84], [76.62, 12.84], [76.48, 12.54], [76.54, 12.28]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Mysuru", "code": "KA-MYS", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.16, 11.96], [76.96, 11.96], [77.04, 12.30], [76.88, 12.60], [76.24, 12.60], [76.08, 12.28], [76.16, 11.96]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Raichur", "code": "KA-RCR", "state": "Karnataka", "source": "Academic schematic zone matching bundled Raichur taluk coverage" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.32, 16.03], [76.48, 15.62], [77.02, 15.62], [77.22, 15.86], [77.58, 15.96], [77.58, 16.42], [77.18, 16.54], [76.74, 16.54], [76.32, 16.36], [76.32, 16.03]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Ramanagara", "code": "KA-RMG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.02, 12.44], [77.52, 12.44], [77.58, 12.72], [77.46, 13.02], [77.08, 13.02], [76.98, 12.72], [77.02, 12.44]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Shivamogga", "code": "KA-SMG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.98, 13.58], [75.88, 13.58], [75.96, 13.94], [75.78, 14.32], [75.08, 14.32], [74.92, 13.94], [74.98, 13.58]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Tumakuru", "code": "KA-TMK", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.62, 12.96], [77.46, 12.96], [77.54, 13.42], [77.38, 13.94], [76.74, 13.94], [76.56, 13.42], [76.62, 12.96]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Udupi", "code": "KA-UDP", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.56, 13.12], [75.06, 13.12], [75.12, 13.42], [74.98, 13.86], [74.60, 13.86], [74.52, 13.44], [74.56, 13.12]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Uttara Kannada", "code": "KA-UTK", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[74.08, 14.08], [74.94, 14.08], [75.04, 14.72], [74.88, 15.32], [74.16, 15.32], [74.04, 14.72], [74.08, 14.08]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Vijayapura", "code": "KA-VJP", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[75.34, 16.46], [76.18, 16.46], [76.28, 16.84], [76.12, 17.24], [75.42, 17.24], [75.26, 16.84], [75.34, 16.46]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Vijayanagara", "code": "KA-VJN", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.02, 14.84], [76.64, 14.84], [76.70, 15.18], [76.56, 15.52], [76.08, 15.52], [75.96, 15.18], [76.02, 14.84]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "district": "Yadgir", "code": "KA-YDG", "state": "Karnataka", "source": "Academic schematic zone centered on KARNATAKA_DISTRICTS coordinates" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.66, 16.48], [77.46, 16.48], [77.54, 16.78], [77.38, 17.04], [76.74, 17.04], [76.60, 16.78], [76.66, 16.48]]]
+      }
+    }
+  ]
+}

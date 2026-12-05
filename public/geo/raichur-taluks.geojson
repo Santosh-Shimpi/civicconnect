@@ -1,0 +1,63 @@
+
+{
+  "type": "FeatureCollection",
+  "name": "raichur_taluks_schematic",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Raichur", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[77.22, 15.96], [77.58, 15.96], [77.58, 16.42], [77.18, 16.42], [77.18, 16.05], [77.22, 16.05], [77.22, 15.96]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Devadurga", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.74, 16.26], [77.18, 16.26], [77.18, 16.54], [76.74, 16.54], [76.74, 16.26]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Sirwar", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.74, 16.05], [77.18, 16.05], [77.18, 16.26], [76.74, 16.26], [76.74, 16.05]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Manvi", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.84, 15.86], [77.22, 15.86], [77.22, 16.05], [76.84, 16.05], [76.84, 15.86]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Lingasugur", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.32, 16.05], [76.74, 16.05], [76.74, 16.36], [76.32, 16.36], [76.32, 16.05]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Maski", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.44, 15.86], [76.84, 15.86], [76.84, 16.05], [76.44, 16.05], [76.44, 15.86]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "taluk": "Sindhanur", "district": "Raichur", "source": "Academic schematic zone centered on RAICHUR_TALUK_CENTERS" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[76.48, 15.62], [77.02, 15.62], [77.02, 15.86], [76.48, 15.86], [76.48, 15.62]]]
+      }
+    }
+  ]
+}
