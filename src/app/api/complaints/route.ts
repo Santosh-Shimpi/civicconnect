@@ -129,9 +129,9 @@ const currentUserId = (ctx.user?.id ?? ctx.profile?.id ?? null) as string | null
         id: pub.id as string,
         complaint_number: pub.complaint_number as string,
         citizen_id:
-  (authRow?.citizen_id as string | null) ??
-  (myComplaintIds.has(String(pub.id)) ? currentUserId : null) ??
-  null,
+  (authRow?.citizen_id as string | undefined) ??
+(myComplaintIds.has(String(pub.id)) ? (currentUserId ?? undefined) : undefined) ??
+undefined,
         title: pub.title as string,
         description: pub.description as string,
         category: pub.category as Complaint['category'],
