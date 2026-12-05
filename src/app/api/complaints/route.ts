@@ -125,7 +125,7 @@ export async function GET() {
       return {
         id: pub.id as string,
         complaint_number: pub.complaint_number as string,
-        citizen_id: authRow ? (authRow.citizen_id as string) : undefined,
+        citizen_id: ((authRow?.citizen_id ?? (pub as Record<string, unknown>)?.citizen_id) as string | null) ?? null,
         title: pub.title as string,
         description: pub.description as string,
         category: pub.category as Complaint['category'],
